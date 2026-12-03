@@ -327,14 +327,59 @@
     return row;
   }
 
+  /* Access Lock & Password Gate */
+  let authToken = "";
+  let authResolver = null;
+
+  function updateLockPill() {
+    const btn = $("auth-lock-btn");
+    const lbl = $("auth-lock-label");
+    if (!btn || !lbl) return;
+    const unlocked = Boolean(authToken);
+    btn.classList.toggle("is-synced", unlocked);
+    lbl.textContent = unlocked ? "UNLOCKED" : "LOCKED";
+  }
+
+  function requestPasswordUnlock() {
+    return new Promise((resolve) => {
+      authResolver = resolve;
+      $("auth-error-msg").hidden = true;
+      $("auth-password-input").value = "";
+      $("auth-modal").hidden = false;
+      setTimeout(() => $("auth-password-input").focus(), 40);
+    });
+  }
+
+  function closeAuthModal(resultToken = "") {
+    $("auth-modal").hidden = true;
+    if (authResolver) {
+      const fn = authResolver;
+      authResolver = null;
+      fn(resultToken);
+    }
+  }
+
   /* API Actions */
-  async function postJson(url, payload) {
+  async function postJson(url, payload, allowPrompt = true) {
+    const headers = { "Content-Type": "application/json" };
+    if (authToken) headers["X-DotCore-Token"] = authToken;
     const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(payload),
     });
-    return res.json();
+    const data = await res.json();
+    if (data && data.auth_required && allowPrompt) {
+      authToken = "";
+      updateLockPill();
+      setStatus("PASSWORD REQUIRED", "alert");
+      const newToken = await requestPasswordUnlock();
+      if (!newToken) {
+        return { ok: false, error: "CANCELLED" };
+      }
+      return postJson(url, payload, false);
+    }
+    return data;
   }
 
   async function launchApp(app) {
@@ -700,6 +745,45 @@
     applyThemeLocal(savedTheme || "dark");
 
     $("theme-toggle").addEventListener("click", toggleTheme);
+    updateLockPill();
+
+    $("auth-lock-btn").addEventListener("click", async () => {
+      if (authToken) {
+        await fetch("/api/auth/lock", { method: "POST" });
+        authToken = "";
+        updateLockPill();
+        setStatus("SYSTEM LOCKED");
+      } else {
+        await requestPasswordUnlock();
+      }
+    });
+
+    $("auth-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const pw = $("auth-password-input").value;
+      try {
+        const res = await fetch("/api/auth/unlock", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: pw }),
+        });
+        const data = await res.json();
+        if (data.ok && data.token) {
+          authToken = data.token;
+          updateLockPill();
+          setStatus("ACCESS UNLOCKED", "ok");
+          closeAuthModal(data.token);
+        } else {
+          $("auth-error-msg").hidden = false;
+          setStatus("INVALID PASSWORD", "alert");
+        }
+      } catch (_) {
+        $("auth-error-msg").hidden = false;
+      }
+    });
+
+    $("auth-modal-close").addEventListener("click", () => closeAuthModal(""));
+    $("auth-modal-cancel").addEventListener("click", () => closeAuthModal(""));
 
     $("sync-toggle").addEventListener("click", () => {
       mirrorSync = !mirrorSync;

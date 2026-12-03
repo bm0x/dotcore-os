@@ -36,6 +36,14 @@
         <span class="inline-status" id="inline-status">[READY]</span>
         <button
           class="sync-chip"
+          id="auth-lock-btn"
+          type="button"
+          title="Lock or Unlock Administrative Access"
+        >
+          <span class="mono-label" id="auth-lock-label">LOCKED</span>
+        </button>
+        <button
+          class="sync-chip"
           id="sync-toggle"
           type="button"
           title="Real-Time Mirror Sync across HDMI and Web"
@@ -393,6 +401,31 @@
       <div class="seg-bar seg-bar-std" id="launch-curtain-bar"></div>
       <span class="mono-label muted" id="launch-curtain-sub">[ALLOCATING COMPOSITOR SURFACE]</span>
     </div>
+  </div>
+
+  <!-- ACCESS PASSWORD MODAL (Required for Protected System / Terminal / OTA Actions) -->
+  <div class="modal-backdrop" id="auth-modal" hidden>
+    <form class="modal-dialog" id="auth-form" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+      <div class="modal-head">
+        <span class="mono-label" id="auth-modal-title">ACCESS AUTHENTICATION</span>
+        <button type="button" class="ghost-link" id="auth-modal-close">[ X ]</button>
+      </div>
+      <label class="field-group">
+        <span class="mono-label muted">SYSTEM PASSWORD</span>
+        <input
+          type="password"
+          id="auth-password-input"
+          class="command-input"
+          placeholder="ENTER PASSWORD..."
+          autocomplete="current-password"
+        />
+      </label>
+      <span class="mono-label val-hot" id="auth-error-msg" hidden>[ERROR: INVALID PASSWORD]</span>
+      <div class="modal-foot">
+        <button type="button" class="pill-btn-secondary" id="auth-modal-cancel">CANCEL</button>
+        <button type="submit" class="pill-btn-primary">UNLOCK</button>
+      </div>
+    </form>
   </div>
 
   <!-- POWER CONFIRMATION MODAL (Flat, 1px Border, No Shadow per DotCore Industrial Spec) -->

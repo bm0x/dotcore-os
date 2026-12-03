@@ -57,7 +57,11 @@ apk add \
   wpa_supplicant \
   wpa_supplicant-openrc \
   dhcpcd \
-  dhcpcd-openrc
+  dhcpcd-openrc \
+  hostapd \
+  dnsmasq \
+  iproute2 \
+  iw
 
 echo "[3/6] Installing optional desktop, audio, AirPlay, RetroArch & server apps..."
 for pkg in \

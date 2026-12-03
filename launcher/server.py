@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
+import hmac
 import json
 import math
 import os
 import platform
 import queue
+import secrets
 import shutil
 import socket
 import subprocess
@@ -351,6 +354,58 @@ class OTAManager:
 OTA = OTAManager()
 
 
+class AuthManager:
+    """Password gate for sensitive system actions (auto-boots UI freely, locks admin access)."""
+
+    SESSION_TTL = 900  # 15 minutes
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hash_file = Path("/etc/dotcore-auth.sha256")
+        self._tokens: dict[str, float] = {}
+
+    def _expected_hash(self) -> str:
+        if IS_ALPINE and self._hash_file.exists():
+            try:
+                val = self._hash_file.read_text(encoding="utf-8").strip()
+                if len(val) == 64:
+                    return val
+            except OSError:
+                pass
+        default_pw = os.environ.get("DOTCORE_ADMIN_PASS", "alpine")
+        return hashlib.sha256(default_pw.encode("utf-8")).hexdigest()
+
+    def verify_and_issue(self, password: str) -> dict[str, Any]:
+        candidate = hashlib.sha256(password.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(candidate, self._expected_hash()):
+            return {"ok": False, "error": "INVALID PASSWORD"}
+        token = secrets.token_hex(24)
+        with self._lock:
+            now = time.time()
+            self._tokens = {k: exp for k, exp in self._tokens.items() if exp > now}
+            self._tokens[token] = now + self.SESSION_TTL
+        return {"ok": True, "token": token, "ttl": self.SESSION_TTL}
+
+    def is_valid(self, token: str | None) -> bool:
+        if not token:
+            return False
+        with self._lock:
+            exp = self._tokens.get(token, 0.0)
+            if exp > time.time():
+                self._tokens[token] = time.time() + self.SESSION_TTL
+                return True
+            self._tokens.pop(token, None)
+            return False
+
+    def lock_all(self) -> dict[str, Any]:
+        with self._lock:
+            self._tokens.clear()
+        return {"ok": True, "locked": True}
+
+
+AUTH = AuthManager()
+
+
 class TelemetryCollector:
     """Reads real Linux/RPi3B+ metrics + maintains synchronized UI state across displays."""
 
@@ -366,6 +421,7 @@ class TelemetryCollector:
         self._cpu_history: collections.deque[int] = collections.deque(initial_history, maxlen=24)
         self._start_time = time.time()
         self._sim_services: dict[str, bool] = {
+            "hotspot": False,
             "docker": True,
             "sshd": True,
             "samba": False,
@@ -505,9 +561,13 @@ class TelemetryCollector:
                 s.connect(("8.8.8.8", 80))
                 return s.getsockname()[0]
         except OSError:
+            if IS_LINUX and Path("/run/dotcore-hotspot/hostapd.pid").exists():
+                return "10.42.0.1"
             return "127.0.0.1"
 
     def _read_wifi_ssid_linux(self) -> str:
+        if Path("/run/dotcore-hotspot/hostapd.pid").exists():
+            return "HOTSPOT AP // 10.42.0.1"
         if shutil.which("iwgetid"):
             try:
                 out = subprocess.check_output(["iwgetid", "-r"], text=True, timeout=1.5).strip()
@@ -630,6 +690,17 @@ class TelemetryCollector:
     def _service_running_linux(self, svc: dict[str, Any]) -> bool:
         unit = svc["unit"]
         svc_type = svc.get("type", "openrc")
+        if svc_type == "hotspot":
+            hotspot_bin = shutil.which("dotcore-hotspot") or "/usr/local/bin/dotcore-hotspot"
+            if Path(hotspot_bin).exists():
+                res = subprocess.run(
+                    [hotspot_bin, "status"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                return res.returncode == 0
+            return False
         if svc_type == "openrc" and shutil.which("rc-service"):
             res = subprocess.run(
                 ["rc-service", unit, "status"],
@@ -674,7 +745,11 @@ class TelemetryCollector:
                 desired = (not currently_active) if target_state is None else target_state
                 action = "start" if desired else "stop"
                 unit = svc["unit"]
-                if svc.get("type") == "openrc" and shutil.which("rc-service"):
+                if svc.get("type") == "hotspot":
+                    hotspot_bin = shutil.which("dotcore-hotspot") or "/usr/local/bin/dotcore-hotspot"
+                    res = subprocess.run([hotspot_bin, action], check=False)
+                    ok = res.returncode == 0
+                elif svc.get("type") == "openrc" and shutil.which("rc-service"):
                     res = subprocess.run(["rc-service", unit, action], check=False)
                     ok = res.returncode == 0
                 elif svc.get("type") == "docker_container" and shutil.which("docker"):
@@ -1042,6 +1117,33 @@ class LauncherHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         body = self._read_json_body()
         config = load_config()
+        auth_token = self.headers.get("X-DotCore-Token") or str(body.get("_token", ""))
+
+        if parsed.path == "/api/auth/unlock":
+            res = AUTH.verify_and_issue(str(body.get("password", "")))
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.UNAUTHORIZED)
+            return
+
+        if parsed.path == "/api/auth/lock":
+            self._send_json(AUTH.lock_all())
+            return
+
+        # Require password unlock for administrative / shell / daemon / OTA / power endpoints
+        protected_paths = {
+            "/api/services/toggle",
+            "/api/scripts/run",
+            "/api/power",
+            "/api/ota/config",
+            "/api/ota/update",
+            "/api/ota/rollback",
+        }
+        is_protected_app = parsed.path == "/api/apps/launch" and str(body.get("id")) == "terminal"
+        if (parsed.path in protected_paths or is_protected_app) and not AUTH.is_valid(auth_token):
+            self._send_json(
+                {"ok": False, "auth_required": True, "error": "PASSWORD REQUIRED"},
+                HTTPStatus.UNAUTHORIZED,
+            )
+            return
 
         if parsed.path == "/api/ui":
             ui = COLLECTOR.update_ui_state(body, source=str(body.get("source", "web")))

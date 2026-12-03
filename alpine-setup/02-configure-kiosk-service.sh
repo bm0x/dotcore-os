@@ -34,6 +34,15 @@ if [ -f ./ota/dotcore-ota.sh ]; then
   cp ./ota/dotcore-ota.sh /usr/local/bin/dotcore-ota
   chmod +x /usr/local/bin/dotcore-ota
 fi
+if [ -f ./alpine-setup/dotcore-hotspot.sh ]; then
+  cp ./alpine-setup/dotcore-hotspot.sh /usr/local/bin/dotcore-hotspot
+  chmod +x /usr/local/bin/dotcore-hotspot
+fi
+cat > /usr/local/bin/dotcore-autologin <<EOF
+#!/bin/sh
+exec /bin/login -f ${LAUNCHER_USER}
+EOF
+chmod +x /usr/local/bin/dotcore-autologin
 if [ -f ./ota/ota-config.json ] && [ ! -f /etc/dotcore-ota.json ]; then
   cp ./ota/ota-config.json /etc/dotcore-ota.json
 fi
@@ -92,12 +101,6 @@ cat > "${LABWC_DIR}/rc.xml" <<'EOF'
     <cornerRadius>0</cornerRadius>
     <font name="Space Mono" size="10" />
   </theme>
-  <windowRules>
-    <!-- Bento Launcher runs frameless fullscreen; native apps open cleanly maximized -->
-    <windowRule title="DCORE-PI3B+ // DOTCORE OS">
-      <action name="ToggleFullscreen" />
-    </windowRule>
-  </windowRules>
   <keyboard>
     <!-- Return instantly to DotCore Bento Launcher -->
     <keybind key="W-Home">
@@ -119,19 +122,32 @@ cat > "${LABWC_DIR}/autostart" <<'EOF'
 command -v pipewire >/dev/null 2>&1 && pipewire &
 command -v wireplumber >/dev/null 2>&1 && wireplumber &
 
-# Force GPU-accelerated EGL/DMA-BUF compositing in WebKitGTK 4.1 (60 FPS on VideoCore IV)
-export GDK_BACKEND=wayland
-export WEBKIT_FORCE_COMPOSITING_MODE=1
-export WEBKIT_DISABLE_DMABUF_RENDERER=0
+# Self-healing fallback: ensure local telemetry backend is listening on 127.0.0.1:8080
+if ! curl -fsS --max-time 1 http://127.0.0.1:8080/api/health >/dev/null 2>&1; then
+  sleep 1
+  if ! curl -fsS --max-time 1 http://127.0.0.1:8080/api/health >/dev/null 2>&1; then
+    python3 /opt/dotcore-current/launcher/server.py --host 0.0.0.0 --port 8080 >/tmp/dotcore-server-fallback.log 2>&1 &
+  fi
+fi
 
-# Launch DotCore Bento UI fullscreen on HDMI using native WebKitGTK 4.1 shell
-exec python3 /opt/dotcore-current/launcher/kiosk-view.py http://127.0.0.1:8080
+# VideoCore IV (RPi 3B+) safe WebKitGTK 2.48 flags — prevents DMABUF black window
+export GDK_BACKEND=wayland
+export WEBKIT_DISABLE_DMABUF_RENDERER=1
+export WEBKIT_DISABLE_COMPOSITING_MODE=1
+
+# Resilient supervisor loop so the kiosk UI always stays alive on HDMI
+(
+  while true; do
+    python3 /opt/dotcore-current/launcher/kiosk-view.py http://127.0.0.1:8080 >>/tmp/dotcore-kiosk.log 2>&1 || true
+    sleep 1
+  done
+) &
 EOF
 
 chmod +x "${LABWC_DIR}/autostart"
 chown -R "${LAUNCHER_USER}:${LAUNCHER_USER}" "/home/${LAUNCHER_USER}/.config" "/home/${LAUNCHER_USER}/.local"
 
-echo "[3/6] Installing OpenRC daemons (dotcore-launcher + auto-rollback watchdog)..."
+echo "[3/6] Installing OpenRC daemons (dotcore-launcher, hotspot auto-fallback & OTA watchdog)..."
 cat > /etc/init.d/dotcore-launcher <<EOF
 #!/sbin/openrc-run
 name="dotcore-launcher"
@@ -141,11 +157,26 @@ command_args="${CURRENT_LINK}/launcher/server.py --host 0.0.0.0 --port 8080"
 command_background="yes"
 pidfile="/run/dotcore-launcher.pid"
 depend() {
-  need net
-  after docker avahi-daemon
+  use net
+  after localmount dbus
 }
 EOF
 chmod +x /etc/init.d/dotcore-launcher
+
+cat > /etc/init.d/dotcore-hotspot-auto <<'EOF'
+#!/sbin/openrc-run
+name="dotcore-hotspot-auto"
+description="Starts standalone DotCore-OS Wi-Fi Hotspot if no Ethernet or client Wi-Fi is active"
+depend() {
+  after networking dhcpcd dotcore-launcher
+}
+start() {
+  ebegin "Checking network for automatic DotCore-OS Wi-Fi Hotspot fallback"
+  /usr/local/bin/dotcore-hotspot auto >/var/log/dotcore-hotspot.log 2>&1 &
+  eend 0
+}
+EOF
+chmod +x /etc/init.d/dotcore-hotspot-auto
 
 cat > /etc/init.d/dotcore-healthcheck <<'EOF'
 #!/sbin/openrc-run
@@ -171,6 +202,7 @@ rc-update add avahi-daemon default || true
 rc-update add docker default || true
 rc-update add shairport-sync default || true
 rc-update add dotcore-launcher default
+rc-update add dotcore-hotspot-auto default
 rc-update add dotcore-healthcheck default
 
 if [ -d /run/openrc ]; then
@@ -179,7 +211,7 @@ if [ -d /run/openrc ]; then
   rc-service dotcore-launcher restart || true
 fi
 
-echo "[5/6] Configuring Wayland GLES2 VSync auto-start on tty1 login..."
+echo "[5/6] Configuring Wayland GLES2 VSync + DBus session auto-start on tty1 login..."
 cat > "/home/${LAUNCHER_USER}/.profile" <<'EOF'
 if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
   export XDG_RUNTIME_DIR="/tmp/xdg-runtime-$(id -u)"
@@ -188,7 +220,11 @@ if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
   # Hardware-accelerated VideoCore IV OpenGL ES 2.0 + atomic VSync compositing
   export WLR_RENDERER=gles2
   export WLR_DRM_NO_ATOMIC=0
-  exec labwc
+  if command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- labwc
+  else
+    exec labwc
+  fi
 fi
 EOF
 chown "${LAUNCHER_USER}:${LAUNCHER_USER}" "/home/${LAUNCHER_USER}/.profile"

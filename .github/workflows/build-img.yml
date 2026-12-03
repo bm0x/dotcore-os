@@ -88,11 +88,12 @@ jobs:
           print("OK: All shell scripts and boot configs use pure Unix LF.")
           PY
 
-      - name: Run ShellCheck on all Alpine, OTA & Image Builder scripts
+      - name: Run ShellCheck on all Alpine, OTA, Hotspot & Image Builder scripts
         run: |
           shellcheck -x \
             alpine-setup/01-install-os-stack.sh \
             alpine-setup/02-configure-kiosk-service.sh \
+            alpine-setup/dotcore-hotspot.sh \
             ota/dotcore-ota.sh \
             image-builder/build-img.sh \
             image-builder/verify-img.sh

@@ -107,6 +107,9 @@ for path in \
   opt/dotcore-current/launcher/web/styles.css \
   opt/dotcore-current/launcher/web/app.js \
   usr/local/bin/dotcore-ota \
+  usr/local/bin/dotcore-hotspot \
+  usr/local/bin/dotcore-autologin \
+  etc/dotcore-auth.sha256 \
   usr/bin/labwc \
   usr/bin/espeak-ng \
   "home/${TARGET_USER}/.config/labwc/autostart" \
@@ -116,6 +119,13 @@ for path in \
 do
   if [[ ! -e "${VERIFY_MNT}/${path}" ]]; then
     echo "[FAIL] Missing expected OS file: /${path}"
+    exit 1
+  fi
+done
+
+for sbin_tool in hostapd dnsmasq; do
+  if [[ ! -x "${VERIFY_MNT}/usr/sbin/${sbin_tool}" && ! -x "${VERIFY_MNT}/usr/bin/${sbin_tool}" ]]; then
+    echo "[FAIL] Missing Hotspot daemon binary: ${sbin_tool}"
     exit 1
   fi
 done
@@ -137,6 +147,7 @@ for rl in \
   etc/runlevels/boot/dotcore-resizefs \
   etc/runlevels/default/seatd \
   etc/runlevels/default/dotcore-launcher \
+  etc/runlevels/default/dotcore-hotspot-auto \
   etc/runlevels/default/dotcore-healthcheck
 do
   if [[ ! -L "${VERIFY_MNT}/${rl}" ]]; then
@@ -145,6 +156,6 @@ do
   fi
 done
 
-grep -q "login -f" "${VERIFY_MNT}/etc/inittab"
+grep -F "dotcore-autologin" "${VERIFY_MNT}/etc/inittab" >/dev/null
 
 echo "[PASS] ALL 8 IMAGE INTEGRITY VERIFICATION CHECKS PASSED!"

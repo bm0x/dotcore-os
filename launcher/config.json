@@ -87,6 +87,13 @@
   ],
   "services": [
     {
+      "id": "hotspot",
+      "label": "WIFI HOTSPOT AP",
+      "unit": "dotcore-hotspot",
+      "type": "hotspot",
+      "detail": "SSID: DotCore-OS // 10.42.0.1"
+    },
+    {
       "id": "docker",
       "label": "DOCKER ENGINE",
       "unit": "docker",

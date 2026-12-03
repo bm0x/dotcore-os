@@ -222,6 +222,10 @@ apk add --no-cache \
   wpa_supplicant \
   wpa_supplicant-openrc \
   wireless-tools \
+  hostapd \
+  dnsmasq \
+  iproute2 \
+  iw \
   chrony \
   chrony-openrc \
   sudo \
@@ -345,9 +349,19 @@ for grp in wheel video audio input seat docker; do
   addgroup "${LAUNCHER_USER}" "${grp}" 2>/dev/null || true
 done
 mkdir -p /etc/sudoers.d
-echo "%wheel ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/wheel
+# Require password when escalating privileges via sudo
+echo "%wheel ALL=(ALL:ALL) ALL" > /etc/sudoers.d/wheel
 chmod 440 /etc/sudoers.d/wheel
 chown -R "${LAUNCHER_USER}:${LAUNCHER_USER}" /opt/dotcore-os
+
+# Store SHA-256 hash of admin password for DotCore UI Security Gate (mode 0600)
+python3 - "${CFG_PI_PASS}" <<'PY'
+import hashlib, pathlib, sys
+digest = hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()
+p = pathlib.Path("/etc/dotcore-auth.sha256")
+p.write_text(digest + "\n", encoding="utf-8")
+p.chmod(0o600)
+PY
 
 # Optional SSH public key hardening
 if [ -n "${CFG_SSH_KEY}" ]; then
@@ -363,8 +377,8 @@ if [ -n "${CFG_SSH_KEY}" ]; then
   fi
 fi
 
-# Auto-login on tty1 -> boots straight into Wayland + DotCore Bento Launcher
-sed -i "s|^tty1::respawn:/sbin/getty.*|tty1::respawn:/bin/login -f ${LAUNCHER_USER} tty1 </dev/tty1 >/dev/tty1 2>\&1|" /etc/inittab
+# Zero-password automatic boot on tty1 via BusyBox getty -n -l (SSH & tty2+ still require password!)
+sed -i 's|^tty1::respawn:/sbin/getty.*|tty1::respawn:/sbin/getty -n -l /usr/local/bin/dotcore-autologin 38400 tty1 linux|' /etc/inittab
 
 cd /opt/dotcore-os
 chmod +x alpine-setup/*.sh ota/*.sh
@@ -396,7 +410,7 @@ done
 for svc in modules sysctl hostname bootmisc syslog networking dhcpcd zram-init; do
   rc-update add "$svc" boot 2>/dev/null || true
 done
-for svc in dbus sshd chronyd avahi-daemon seatd docker shairport-sync dotcore-launcher dotcore-healthcheck; do
+for svc in dbus sshd chronyd avahi-daemon seatd docker shairport-sync dotcore-launcher dotcore-hotspot-auto dotcore-healthcheck; do
   rc-update add "$svc" default 2>/dev/null || true
 done
 rc-update add mount-ro killprocs savecache shutdown 2>/dev/null || true
