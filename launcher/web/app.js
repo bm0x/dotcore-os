@@ -232,7 +232,10 @@
       try {
         const data = JSON.parse(evt.data);
         render(data, { fromTelemetry: false });
-      } catch (_) {}
+      } catch (err) {
+        console.error("[DOTCORE] state render error:", err);
+        setStatus("RENDER ERROR", "alert");
+      }
     });
 
     sseSource.addEventListener("telemetry", (evt) => {
@@ -241,7 +244,9 @@
       try {
         const data = JSON.parse(evt.data);
         render(data, { fromTelemetry: true });
-      } catch (_) {}
+      } catch (err) {
+        console.error("[DOTCORE] telemetry render error:", err);
+      }
     });
 
     sseSource.addEventListener("ui_sync", (evt) => {
@@ -605,6 +610,7 @@
 
   /* Render Full State */
   function render(state, { fromTelemetry = false } = {}) {
+    if (!state || !state.time || !state.cpu || !state.memory) return;
     lastState = state;
 
     $("device-name").textContent = state.device?.name || "DCORE-PI3B+";

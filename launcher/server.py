@@ -1533,18 +1533,70 @@ class TelemetryCollector:
 
     def _collect_slow(self, config: dict[str, Any]) -> dict[str, Any]:
         """Subprocess-backed probes. May block for seconds on a Pi: NEVER call while holding a lock."""
-        vol, muted = self._read_volume()
+        try:
+            vol, muted = self._read_volume()
+        except Exception:  # noqa: BLE001
+            vol, muted = self._sim_volume, self._sim_muted
+        try:
+            ip_addr = self._read_ip()
+        except Exception:  # noqa: BLE001
+            ip_addr = "10.42.0.1" if IS_LINUX else "127.0.0.1"
+        try:
+            link = self._read_wifi_ssid_linux() if IS_LINUX else "WIFI 5GHZ // -52DBM"
+        except Exception:  # noqa: BLE001
+            link = "LOCAL"
+        try:
+            media = self._read_media_linux() if IS_LINUX else None
+        except Exception:  # noqa: BLE001
+            media = None
+        try:
+            storage = self._read_storage()
+        except Exception:  # noqa: BLE001
+            storage = {"used_gb": 0.0, "total_gb": 32.0, "percent": 0}
+        try:
+            services = self.get_services(config)
+        except Exception:  # noqa: BLE001
+            services = []
+        try:
+            wifi = WIFI.status()
+        except Exception:  # noqa: BLE001
+            wifi = {"ok": False, "sta": {"connected": False}, "hotspot": {"active": False, "mode": "OFF"}}
         return {
             "network": {
-                "ip": self._read_ip(),
-                "link": self._read_wifi_ssid_linux() if IS_LINUX else "WIFI 5GHZ // -52DBM",
+                "ip": ip_addr,
+                "link": link,
                 "connected": True,
             },
             "audio": {"volume": vol, "muted": muted},
-            "media": self._read_media_linux() if IS_LINUX else None,
+            "media": media,
+            "storage": storage,
+            "services": services,
+            "wifi": wifi,
+        }
+
+    def _default_slow(self, config: dict[str, Any]) -> dict[str, Any]:
+        """Instant non-blocking placeholder used only during the first ~1s before sampler finishes."""
+        return {
+            "network": {"ip": "10.42.0.1" if IS_LINUX else "127.0.0.1", "link": "SYNCING...", "connected": True},
+            "audio": {"volume": self._sim_volume, "muted": self._sim_muted},
+            "media": None,
             "storage": self._read_storage(),
-            "services": self.get_services(config),
-            "wifi": WIFI.status(),
+            "services": [
+                {
+                    "id": s["id"],
+                    "label": s["label"],
+                    "unit": s["unit"],
+                    "detail": s.get("detail", ""),
+                    "active": False,
+                }
+                for s in config.get("services", [])
+            ],
+            "wifi": {
+                "ok": True,
+                "sta": {"connected": False, "ssid": "", "ip": "", "channel": 0, "band": "", "signal_dbm": 0, "iface": "wlan0"},
+                "hotspot": {"active": False, "mode": "SYNCING", "iface": "wlan0", "ssid": "DotCore-OS", "ip": "10.42.0.1", "channel": 6, "band": "2.4GHz", "nat": True, "concurrent": True, "has_usb_wifi": False},
+                "saved_ssid": "",
+            },
         }
 
     def _get_slow(self, config: dict[str, Any]) -> dict[str, Any]:
@@ -1552,8 +1604,14 @@ class TelemetryCollector:
         with self._cache_lock:
             cached = self._slow_cache
             ota_cached = self._ota_cache
-        # While the sampler thread is alive, request handlers NEVER block on probes.
-        if cached is None or (not self._sampler_running and now - cached[0] > 5.0):
+        # When the background sampler is running, request handlers NEVER block on subprocesses.
+        if self._sampler_running:
+            slow_data = cached[1] if cached is not None else self._default_slow(config)
+            ota_data = ota_cached[1] if ota_cached is not None else {"ok": True, "current": "...", "snapshots": []}
+            return {**slow_data, "ota": ota_data}
+
+        # Direct in-process / unit-test mode (no sampler thread)
+        if cached is None or now - cached[0] > 5.0:
             fresh = self._collect_slow(config)
             with self._cache_lock:
                 self._slow_cache = (time.time(), fresh)
@@ -1597,6 +1655,7 @@ class TelemetryCollector:
     def run_sampler(self) -> None:
         """Background thread: refreshes slow probes and PUSHES telemetry over SSE (no client polling)."""
         self._sampler_running = True
+        self._wake.set()  # populate real telemetry immediately on startup
         while True:
             woke = self._wake.wait(timeout=1.0)
             self._wake.clear()
@@ -1612,7 +1671,10 @@ class TelemetryCollector:
                         self._slow_cache = (time.time(), fresh)
                 if ota_age >= self.OTA_TTL or self._ota_dirty:
                     self._ota_dirty = False
-                    ota_val = OTA.status()
+                    try:
+                        ota_val = OTA.status()
+                    except Exception:  # noqa: BLE001
+                        ota_val = {"ok": False, "current": "---", "snapshots": []}
                     with self._cache_lock:
                         self._ota_cache = (time.time(), ota_val)
                 if BROKER.client_count() > 0:
@@ -1682,11 +1744,11 @@ class LauncherHandler(SimpleHTTPRequestHandler):
         q = BROKER.subscribe()
         try:
             self.wfile.write(b"retry: 1000\n\n")
+            self.wfile.flush()
             # Full state goes ONLY to the connecting client (never broadcast: that used to make every
             # other display re-apply state and could roll back in-flight changes).
             BROKER.send(q, "state", COLLECTOR.snapshot(load_config()))
             BROKER.publish("presence", {"synced_displays": BROKER.client_count()})
-            self.wfile.flush()
             while True:
                 try:
                     msg = q.get(timeout=15)
@@ -1697,6 +1759,8 @@ class LauncherHandler(SimpleHTTPRequestHandler):
                     self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
+        except Exception as exc:  # noqa: BLE001
+            print(f"[DOTCORE-OS] sse stream error: {exc}", flush=True)
         finally:
             BROKER.unsubscribe(q)
             BROKER.publish("presence", {"synced_displays": max(BROKER.client_count(), 1)})
@@ -1704,7 +1768,11 @@ class LauncherHandler(SimpleHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         if parsed.path == "/api/state":
-            self._send_json(COLLECTOR.snapshot(load_config()))
+            try:
+                self._send_json(COLLECTOR.snapshot(load_config()))
+            except Exception as exc:  # noqa: BLE001
+                print(f"[DOTCORE-OS] /api/state error: {exc}", flush=True)
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
         if parsed.path == "/api/events":
             self._serve_sse()
