@@ -1643,6 +1643,13 @@ class LauncherHandler(SimpleHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
 
+    def end_headers(self) -> None:
+        # Prevent stale browser/WebKitGTK cache mismatch between index.html and app.js after OTA
+        existing = {k.lower() for k, _ in getattr(self, "_headers_buffer", []) if isinstance(k, str)}
+        if not any(b"cache-control:" in h.lower() for h in getattr(self, "_headers_buffer", []) if isinstance(h, bytes)) and "cache-control" not in existing:
+            self.send_header("Cache-Control", "no-cache, must-revalidate")
+        super().end_headers()
+
     def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
         raw = json.dumps(payload).encode("utf-8")
         self.send_response(status)

@@ -1170,31 +1170,40 @@
       adjustAudio({ muted });
     });
 
-    $("btn-reboot").addEventListener("click", () => openPowerModal("reboot"));
-    $("btn-poweroff").addEventListener("click", () => openPowerModal("poweroff"));
-    $("wifi-scan-btn").addEventListener("click", scanWifi);
-    $("wifi-connect-form").addEventListener("submit", connectWifi);
-    $("wifi-disconnect-btn").addEventListener("click", disconnectWifi);
-    $("hotspot-config-form").addEventListener("submit", saveHotspotConfig);
-    $("hs-concurrent-btn").addEventListener("click", () => {
+    const on = (id, ev, fn) => {
+      const el = $(id);
+      if (el) el.addEventListener(ev, fn);
+    };
+
+    on("btn-reboot", "click", () => openPowerModal("reboot"));
+    on("btn-poweroff", "click", () => openPowerModal("poweroff"));
+    on("wifi-scan-btn", "click", scanWifi);
+    on("wifi-connect-form", "submit", connectWifi);
+    on("wifi-disconnect-btn", "click", disconnectWifi);
+    on("hotspot-config-form", "submit", saveHotspotConfig);
+    on("hs-concurrent-btn", "click", () => {
       hsConcurrent = !hsConcurrent;
       const btn = $("hs-concurrent-btn");
-      btn.classList.toggle("is-on", hsConcurrent);
-      btn.setAttribute("aria-pressed", String(hsConcurrent));
+      if (btn) {
+        btn.classList.toggle("is-on", hsConcurrent);
+        btn.setAttribute("aria-pressed", String(hsConcurrent));
+      }
     });
-    $("hs-nat-btn").addEventListener("click", () => {
+    on("hs-nat-btn", "click", () => {
       hsNat = !hsNat;
       const btn = $("hs-nat-btn");
-      btn.classList.toggle("is-on", hsNat);
-      btn.setAttribute("aria-pressed", String(hsNat));
+      if (btn) {
+        btn.classList.toggle("is-on", hsNat);
+        btn.setAttribute("aria-pressed", String(hsNat));
+      }
     });
-    $("ota-config-form").addEventListener("submit", saveOtaConfig);
-    $("ota-check-btn").addEventListener("click", checkOta);
-    $("ota-update-btn").addEventListener("click", runOtaUpdate);
-    $("ota-rollback-btn").addEventListener("click", () => triggerRollback(null));
-    $("modal-close").addEventListener("click", closePowerModal);
-    $("modal-cancel").addEventListener("click", closePowerModal);
-    $("modal-confirm").addEventListener("click", async () => {
+    on("ota-config-form", "submit", saveOtaConfig);
+    on("ota-check-btn", "click", checkOta);
+    on("ota-update-btn", "click", runOtaUpdate);
+    on("ota-rollback-btn", "click", () => triggerRollback(null));
+    on("modal-close", "click", closePowerModal);
+    on("modal-cancel", "click", closePowerModal);
+    on("modal-confirm", "click", async () => {
       const act = pendingPowerAction;
       closePowerModal();
       if (!act) return;
