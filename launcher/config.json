@@ -14,8 +14,9 @@
       "id": "terminal",
       "name": "TERMINAL",
       "category": "DESKTOP",
-      "subtitle": "FOOT // ZSH SHELL",
+      "subtitle": "FOOT // WEB SHELL",
       "command": ["foot"],
+      "web_mode": "terminal",
       "icon": "terminal",
       "featured": true
     },
@@ -23,8 +24,9 @@
       "id": "browser",
       "name": "BROWSER",
       "category": "DESKTOP",
-      "subtitle": "EPIPHANY // WEBKIT",
+      "subtitle": "EPIPHANY // WAYLAND",
       "command": ["epiphany"],
+      "web_mode": "screen",
       "icon": "globe",
       "featured": true
     },
@@ -32,8 +34,9 @@
       "id": "files",
       "name": "FILES",
       "category": "DESKTOP",
-      "subtitle": "PCMANFM // LOCAL",
+      "subtitle": "PCMANFM // WEB FILES",
       "command": ["pcmanfm"],
+      "web_mode": "files",
       "icon": "folder",
       "featured": false
     },
@@ -43,6 +46,7 @@
       "category": "MEDIA",
       "subtitle": "MPV // HW VC4",
       "command": ["mpv", "--player-operation-mode=pseudo-gui"],
+      "web_mode": "screen",
       "icon": "play",
       "featured": true
     },
@@ -52,6 +56,8 @@
       "category": "MEDIA",
       "subtitle": "WEBKIT // STREAM",
       "command": ["python3", "/opt/dotcore-current/launcher/kiosk-view.py", "https://www.youtube.com/tv", "--windowed"],
+      "url": "https://www.youtube.com/tv",
+      "web_mode": "url",
       "icon": "tv",
       "featured": false
     },
@@ -61,6 +67,7 @@
       "category": "ENTERTAINMENT",
       "subtitle": "LIBRETRO // KMS",
       "command": ["retroarch"],
+      "web_mode": "screen",
       "icon": "gamepad",
       "featured": true
     },
@@ -71,6 +78,9 @@
       "subtitle": "HOME ASSISTANT",
       "command": ["python3", "/opt/dotcore-current/launcher/kiosk-view.py", "http://homeassistant.local:8123", "--windowed"],
       "url": "http://homeassistant.local:8123",
+      "web_mode": "url",
+      "web_port": 8123,
+      "web_path": "/",
       "icon": "home",
       "featured": true
     },
@@ -81,6 +91,9 @@
       "subtitle": "AD BLOCKER // DNS",
       "command": ["python3", "/opt/dotcore-current/launcher/kiosk-view.py", "http://pi.hole/admin", "--windowed"],
       "url": "http://pi.hole/admin",
+      "web_mode": "url",
+      "web_port": 80,
+      "web_path": "/admin",
       "icon": "shield",
       "featured": false
     }

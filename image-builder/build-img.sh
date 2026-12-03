@@ -286,7 +286,11 @@ for pkg in \
   retroarch \
   docker \
   docker-cli-compose \
-  samba
+  samba \
+  wayvnc \
+  grim \
+  wtype \
+  ttyd
 do
   apk add --no-cache "$pkg" || echo "[WARN] Optional package skipped: $pkg"
 done

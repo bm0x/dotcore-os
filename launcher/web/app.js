@@ -18,6 +18,8 @@
   };
 
   const clientId = `c-${Math.random().toString(36).slice(2, 10)}`;
+  const isLocalKiosk = ["127.0.0.1", "localhost"].includes(window.location.hostname);
+  let appLaunchTarget = isLocalKiosk ? "hdmi" : "both";
   let currentView = "overview";
   let currentAppCategory = "ALL";
   let mirrorSync = true;
@@ -520,14 +522,303 @@
     return data;
   }
 
+  async function authFetch(url, allowPrompt = true) {
+    const headers = {};
+    if (authToken) headers["X-DotCore-Token"] = authToken;
+    const res = await fetch(url, { headers, cache: "no-store" });
+    if (res.status === 401 && allowPrompt) {
+      authToken = "";
+      updateLockPill();
+      setStatus("PASSWORD REQUIRED", "alert");
+      const newToken = await requestPasswordUnlock();
+      if (!newToken) return null;
+      return authFetch(url, false);
+    }
+    return res;
+  }
+
+  function resolveWebAppUrl(app) {
+    if (app.web_port) {
+      const proto = window.location.protocol || "http:";
+      const host = window.location.hostname || "10.42.0.1";
+      const portPart = app.web_port === 80 ? "" : `:${app.web_port}`;
+      return `${proto}//${host}${portPart}${app.web_path || "/"}`;
+    }
+    return app.url || "";
+  }
+
   async function launchApp(app) {
-    setStatus(`LAUNCHING ${app.name}...`);
+    const target = isLocalKiosk ? "hdmi" : appLaunchTarget;
+    setStatus(`LAUNCHING ${app.name} [${target.toUpperCase()}]...`);
     try {
-      const data = await postJson("/api/apps/launch", { id: app.id });
+      const data = await postJson("/api/apps/launch", { id: app.id, target });
       setStatus(data.message || `LAUNCHED ${app.name}`, data.ok ? "ok" : "alert");
+      if (!data.ok) return;
+
+      if (!isLocalKiosk && target !== "hdmi") {
+        const mode = data.web_mode || app.web_mode || "screen";
+        if (mode === "terminal") {
+          openWorkspace("terminal");
+        } else if (mode === "files") {
+          openWorkspace("files");
+        } else if (mode === "url") {
+          const url = resolveWebAppUrl(app);
+          if (url) window.open(url, "_blank", "noopener");
+        } else {
+          openWorkspace("screen");
+        }
+      }
     } catch (_) {
       setStatus("ERROR: LAUNCH FAILED", "alert");
     }
+  }
+
+  /* ========================================================================
+     Dual-Environment Workspace (Web Terminal / Web Files / Live Wayland Screen)
+     ======================================================================== */
+  let wsCurrentTab = "terminal";
+  let wsFilesPath = "";
+  let wsFilesParent = "";
+  let wsTermHistory = [];
+  let wsTermHistIdx = -1;
+  let wsScreenTimer = null;
+  let wsScreenPaused = false;
+  let wsScreenBlobUrl = "";
+
+  function stopScreenStream() {
+    if (wsScreenTimer) {
+      clearInterval(wsScreenTimer);
+      wsScreenTimer = null;
+    }
+  }
+
+  function closeWorkspace() {
+    stopScreenStream();
+    const modal = $("workspace-modal");
+    if (modal) modal.hidden = true;
+  }
+
+  function openWorkspace(tab = "terminal") {
+    const modal = $("workspace-modal");
+    if (!modal) return;
+    modal.hidden = false;
+    setWorkspaceTab(tab);
+  }
+
+  function setWorkspaceTab(tab) {
+    wsCurrentTab = tab;
+    stopScreenStream();
+    document.querySelectorAll("#ws-tabs .seg-opt").forEach((b) => {
+      b.classList.toggle("is-active", b.dataset.ws === tab);
+    });
+    ["terminal", "files", "screen"].forEach((name) => {
+      const pane = $(`ws-pane-${name}`);
+      if (pane) pane.hidden = name !== tab;
+    });
+    if (tab === "terminal") {
+      void initTerminalPane();
+    } else if (tab === "files") {
+      void loadFiles(wsFilesPath);
+    } else if (tab === "screen") {
+      wsScreenPaused = false;
+      const tgl = $("ws-screen-toggle");
+      if (tgl) tgl.textContent = "PAUSE";
+      void initScreenPane();
+    }
+  }
+
+  async function initTerminalPane() {
+    try {
+      const res = await fetch("/api/terminal/status", { cache: "no-store" });
+      const st = await res.json();
+      if (st.cwd && $("ws-term-cwd")) $("ws-term-cwd").textContent = st.cwd;
+      const ttydLink = $("ws-ttyd-link");
+      if (ttydLink) {
+        if (st.ttyd_active) {
+          ttydLink.href = `http://${window.location.hostname}:${st.ttyd_port || 7681}`;
+          ttydLink.hidden = false;
+        } else {
+          ttydLink.hidden = true;
+        }
+      }
+    } catch (_) {}
+    setTimeout(() => $("ws-term-input")?.focus(), 40);
+  }
+
+  async function runTerminalCommand(cmd) {
+    const clean = (cmd || "").trim();
+    if (!clean) return;
+    const outEl = $("ws-term-output");
+    wsTermHistory.unshift(clean);
+    if (wsTermHistory.length > 40) wsTermHistory.pop();
+    wsTermHistIdx = -1;
+
+    if (outEl) {
+      outEl.textContent += `\n$ ${clean}\n`;
+      outEl.scrollTop = outEl.scrollHeight;
+    }
+    try {
+      const res = await postJson("/api/terminal/exec", { command: clean });
+      if (res.cwd && $("ws-term-cwd")) $("ws-term-cwd").textContent = res.cwd;
+      if (outEl) {
+        outEl.textContent += res.output || (res.error ? `[ERROR] ${res.error}\n` : "");
+        outEl.scrollTop = outEl.scrollHeight;
+      }
+    } catch (_) {
+      if (outEl) outEl.textContent += "[ERROR: TERMINAL REQUEST FAILED]\n";
+    }
+  }
+
+  function formatBytes(n) {
+    if (!n) return "0 B";
+    if (n < 1024) return `${n} B`;
+    if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / 1048576).toFixed(1)} MB`;
+  }
+
+  async function loadFiles(relPath = "") {
+    const list = $("ws-files-list");
+    if (!list) return;
+    list.innerHTML = '<div class="ws-file-row"><span class="mono-label muted">LOADING...</span></div>';
+    const res = await authFetch(`/api/files/list?path=${encodeURIComponent(relPath)}`);
+    if (!res) {
+      list.innerHTML = '<div class="ws-file-row"><span class="mono-label muted">UNLOCK REQUIRED</span></div>';
+      return;
+    }
+    const data = await res.json();
+    if (!data.ok) {
+      list.innerHTML = `<div class="ws-file-row"><span class="mono-label val-hot">${data.error || "ERROR"}</span></div>`;
+      return;
+    }
+    wsFilesPath = data.path || "";
+    wsFilesParent = data.parent || "";
+    if ($("ws-files-path")) {
+      $("ws-files-path").textContent = wsFilesPath ? `${data.root}/${wsFilesPath}` : data.root;
+    }
+    list.innerHTML = "";
+    if (!data.entries.length) {
+      list.innerHTML = '<div class="ws-file-row"><span class="mono-label muted">EMPTY DIRECTORY</span></div>';
+      return;
+    }
+    data.entries.forEach((entry) => {
+      const row = document.createElement("div");
+      row.className = "ws-file-row";
+      const nameBtn = document.createElement("button");
+      nameBtn.type = "button";
+      nameBtn.className = "ws-file-name";
+      nameBtn.textContent = entry.is_dir ? `[DIR] ${entry.name}/` : entry.name;
+      nameBtn.addEventListener("click", () => {
+        if (entry.is_dir) void loadFiles(entry.path);
+        else void downloadFile(entry.path, entry.name);
+      });
+
+      const meta = document.createElement("span");
+      meta.className = "mono-label muted";
+      meta.textContent = entry.is_dir ? entry.mtime : `${formatBytes(entry.size)} // ${entry.mtime}`;
+
+      const actions = document.createElement("div");
+      actions.className = "ws-quick-btns";
+      if (!entry.is_dir) {
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "ghost-link";
+        dlBtn.textContent = "GET";
+        dlBtn.addEventListener("click", () => void downloadFile(entry.path, entry.name));
+        actions.appendChild(dlBtn);
+      }
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "ghost-link";
+      delBtn.textContent = "DEL";
+      delBtn.addEventListener("click", async () => {
+        const r = await postJson("/api/files/delete", { path: entry.path });
+        setStatus(r.message || r.error || "DONE", r.ok ? "ok" : "alert");
+        if (r.ok) void loadFiles(wsFilesPath);
+      });
+      actions.appendChild(delBtn);
+
+      row.appendChild(nameBtn);
+      row.appendChild(meta);
+      row.appendChild(actions);
+      list.appendChild(row);
+    });
+  }
+
+  async function downloadFile(relPath, filename) {
+    const res = await authFetch(`/api/files/download?path=${encodeURIComponent(relPath)}`);
+    if (!res || !res.ok) return;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function uploadSelectedFile(file) {
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      setStatus("MAX UPLOAD 10MB", "alert");
+      return;
+    }
+    setStatus(`UPLOADING ${file.name}...`);
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const result = String(reader.result || "");
+      const b64 = result.includes(",") ? result.split(",", 2)[1] : result;
+      const res = await postJson("/api/files/upload", {
+        path: wsFilesPath,
+        filename: file.name,
+        content_b64: b64,
+      });
+      setStatus(res.message || res.error || "UPLOADED", res.ok ? "ok" : "alert");
+      if (res.ok) void loadFiles(wsFilesPath);
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function initScreenPane() {
+    try {
+      const res = await fetch("/api/screen/status", { cache: "no-store" });
+      const st = await res.json();
+      const host = window.location.hostname || "10.42.0.1";
+      const vncTxt = st.wayvnc_active ? `WAYVNC LIVE (${host}:${st.wayvnc_port})` : `VNC PORT ${st.wayvnc_port}`;
+      const capTxt = st.grim_available ? "GRIM LIVE" : "PREVIEW";
+      if ($("ws-screen-meta")) {
+        $("ws-screen-meta").textContent = `${capTxt} // ${vncTxt}`;
+      }
+    } catch (_) {}
+    await fetchScreenFrame();
+    stopScreenStream();
+    wsScreenTimer = setInterval(() => {
+      if (!wsScreenPaused && wsCurrentTab === "screen") {
+        void fetchScreenFrame();
+      }
+    }, 1200);
+  }
+
+  async function fetchScreenFrame() {
+    const res = await authFetch(`/api/screen/frame?t=${Date.now()}`);
+    if (!res || !res.ok) {
+      stopScreenStream();
+      return;
+    }
+    const blob = await res.blob();
+    const img = $("ws-screen-img");
+    if (!img) return;
+    const nextUrl = URL.createObjectURL(blob);
+    img.src = nextUrl;
+    if (wsScreenBlobUrl) URL.revokeObjectURL(wsScreenBlobUrl);
+    wsScreenBlobUrl = nextUrl;
+  }
+
+  async function sendScreenInput(action, text) {
+    const res = await postJson("/api/screen/input", { action, text });
+    setStatus(res.message || res.error || "SENT", res.ok ? "ok" : "alert");
+    if (res.ok) setTimeout(() => void fetchScreenFrame(), 250);
   }
 
   async function toggleService(id) {
@@ -1157,6 +1448,82 @@
       btn.addEventListener("click", () => setCategory(btn.dataset.cat));
     });
 
+    document.querySelectorAll("#app-target-filter .seg-opt").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.target === appLaunchTarget);
+      btn.addEventListener("click", () => {
+        appLaunchTarget = btn.dataset.target;
+        document.querySelectorAll("#app-target-filter .seg-opt").forEach((b) => {
+          b.classList.toggle("is-active", b.dataset.target === appLaunchTarget);
+        });
+        setStatus(`APP TARGET // ${appLaunchTarget.toUpperCase()}`);
+      });
+    });
+
+    const onEarly = (id, ev, fn) => {
+      const el = $(id);
+      if (el) el.addEventListener(ev, fn);
+    };
+    onEarly("open-live-screen-btn", "click", () => openWorkspace("screen"));
+    onEarly("ws-close-btn", "click", closeWorkspace);
+    document.querySelectorAll("#ws-tabs .seg-opt").forEach((btn) => {
+      btn.addEventListener("click", () => setWorkspaceTab(btn.dataset.ws));
+    });
+    onEarly("ws-term-form", "submit", (e) => {
+      e.preventDefault();
+      const inp = $("ws-term-input");
+      if (!inp) return;
+      void runTerminalCommand(inp.value);
+      inp.value = "";
+    });
+    onEarly("ws-term-input", "keydown", (e) => {
+      if (e.key === "ArrowUp" && wsTermHistory.length) {
+        e.preventDefault();
+        wsTermHistIdx = Math.min(wsTermHistory.length - 1, wsTermHistIdx + 1);
+        e.target.value = wsTermHistory[wsTermHistIdx];
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        wsTermHistIdx = Math.max(-1, wsTermHistIdx - 1);
+        e.target.value = wsTermHistIdx >= 0 ? wsTermHistory[wsTermHistIdx] : "";
+      }
+    });
+    onEarly("ws-term-clear", "click", () => {
+      if ($("ws-term-output")) $("ws-term-output").textContent = "";
+    });
+    document.querySelectorAll("[data-term-cmd]").forEach((btn) => {
+      btn.addEventListener("click", () => void runTerminalCommand(btn.dataset.termCmd));
+    });
+    onEarly("ws-files-up", "click", () => void loadFiles(wsFilesParent));
+    onEarly("ws-files-refresh", "click", () => void loadFiles(wsFilesPath));
+    onEarly("ws-files-mkdir", "click", async () => {
+      const name = window.prompt("NEW FOLDER NAME:");
+      if (!name) return;
+      const r = await postJson("/api/files/mkdir", { path: wsFilesPath, name });
+      setStatus(r.message || r.error || "DONE", r.ok ? "ok" : "alert");
+      if (r.ok) void loadFiles(wsFilesPath);
+    });
+    onEarly("ws-files-upload-btn", "click", () => $("ws-files-upload-input")?.click());
+    onEarly("ws-files-upload-input", "change", (e) => {
+      const f = e.target.files?.[0];
+      if (f) void uploadSelectedFile(f);
+      e.target.value = "";
+    });
+    onEarly("ws-screen-toggle", "click", () => {
+      wsScreenPaused = !wsScreenPaused;
+      const tgl = $("ws-screen-toggle");
+      if (tgl) tgl.textContent = wsScreenPaused ? "RESUME" : "PAUSE";
+    });
+    onEarly("ws-screen-refresh", "click", () => void fetchScreenFrame());
+    document.querySelectorAll("[data-ws-key]").forEach((btn) => {
+      btn.addEventListener("click", () => void sendScreenInput("key", btn.dataset.wsKey));
+    });
+    onEarly("ws-screen-type-form", "submit", (e) => {
+      e.preventDefault();
+      const inp = $("ws-screen-type-input");
+      if (!inp || !inp.value) return;
+      void sendScreenInput("type", inp.value);
+      inp.value = "";
+    });
+
     document.querySelectorAll("[data-media]").forEach((btn) => {
       btn.addEventListener("click", () => triggerMedia(btn.dataset.media));
     });
@@ -1224,7 +1591,10 @@
       if (e.key === "3") setView("services");
       if (e.key === "4") setView("system");
       if (e.key.toLowerCase() === "t") toggleTheme();
-      if (e.key === "Escape") closePowerModal();
+      if (e.key === "Escape") {
+        closePowerModal();
+        closeWorkspace();
+      }
     });
 
     connectSSE();

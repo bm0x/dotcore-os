@@ -81,7 +81,11 @@ for pkg in \
   avahi \
   docker \
   docker-cli-compose \
-  samba
+  samba \
+  wayvnc \
+  grim \
+  wtype \
+  ttyd
 do
   apk add "$pkg" || echo "[WARN] Optional package skipped: $pkg"
 done

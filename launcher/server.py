@@ -17,6 +17,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import base64
 import collections
 import hashlib
 import hmac
@@ -25,17 +26,20 @@ import math
 import os
 import platform
 import queue
+import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
@@ -910,6 +914,339 @@ class WifiManager:
 WIFI = WifiManager()
 
 
+def detect_wayland_session() -> dict[str, str]:
+    """Locate the active labwc Wayland display socket and owning user (even when server runs as root)."""
+    user = os.environ.get("DOTCORE_USER", "pi")
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+    display = os.environ.get("WAYLAND_DISPLAY", "")
+
+    if IS_LINUX and (not runtime_dir or not display):
+        candidates = list(Path("/run/user").glob("*/wayland-*")) + list(Path("/tmp").glob("xdg-runtime-*/wayland-*"))
+        for sock in sorted(candidates):
+            if sock.name.endswith(".lock"):
+                continue
+            runtime_dir = str(sock.parent)
+            display = sock.name
+            try:
+                import pwd
+
+                user = pwd.getpwuid(sock.stat().st_uid).pw_name
+            except Exception:  # noqa: BLE001
+                pass
+            break
+
+    return {
+        "user": user,
+        "runtime_dir": runtime_dir or "/run/user/1000",
+        "display": display or "wayland-0",
+    }
+
+
+def spawn_in_wayland(cmd: list[str], capture: bool = False, timeout: float = 8.0) -> subprocess.CompletedProcess[bytes] | subprocess.Popen[bytes]:
+    """Run a Wayland app or probe inside the active labwc user session."""
+    sess = detect_wayland_session()
+    env = os.environ.copy()
+    env.update(
+        {
+            "XDG_RUNTIME_DIR": sess["runtime_dir"],
+            "WAYLAND_DISPLAY": sess["display"],
+            "GDK_BACKEND": "wayland",
+            "WEBKIT_DISABLE_DMABUF_RENDERER": "1",
+            "WEBKIT_DISABLE_COMPOSITING_MODE": "1",
+        }
+    )
+
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if IS_LINUX and is_root and sess["user"] and sess["user"] != "root" and shutil.which("su"):
+        quoted = " ".join(shlex.quote(c) for c in cmd)
+        inner = (
+            f"export XDG_RUNTIME_DIR={shlex.quote(sess['runtime_dir'])} "
+            f"WAYLAND_DISPLAY={shlex.quote(sess['display'])} "
+            "GDK_BACKEND=wayland WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1; "
+            f"exec {quoted}"
+        )
+        full_cmd = ["su", "-s", "/bin/sh", sess["user"], "-c", inner]
+    else:
+        full_cmd = cmd
+
+    if capture:
+        return subprocess.run(full_cmd, capture_output=True, timeout=timeout, env=env, check=False)
+    return subprocess.Popen(
+        full_cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=env,
+    )
+
+
+class FileExplorerManager:
+    """Safe, zero-bloat Web File Explorer rooted at /home/pi (or project dir in Preview)."""
+
+    MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+
+    def __init__(self) -> None:
+        self._root = Path("/home/pi") if IS_ALPINE and Path("/home/pi").exists() else BASE_DIR.parent
+
+    def _resolve(self, rel_path: str) -> Path:
+        clean = (rel_path or "").strip().lstrip("/\\")
+        target = (self._root / clean).resolve()
+        root_res = self._root.resolve()
+        if target != root_res and root_res not in target.parents:
+            raise ValueError("PATH OUTSIDE HOME ROOT")
+        return target
+
+    def _rel(self, p: Path) -> str:
+        rel = p.resolve().relative_to(self._root.resolve())
+        s = rel.as_posix()
+        return "" if s == "." else s
+
+    def list_dir(self, rel_path: str = "") -> dict[str, Any]:
+        try:
+            target = self._resolve(rel_path)
+            if not target.exists() or not target.is_dir():
+                return {"ok": False, "error": "DIRECTORY NOT FOUND"}
+            entries: list[dict[str, Any]] = []
+            for item in sorted(target.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+                try:
+                    st = item.stat()
+                    entries.append(
+                        {
+                            "name": item.name,
+                            "path": self._rel(item),
+                            "is_dir": item.is_dir(),
+                            "size": 0 if item.is_dir() else st.st_size,
+                            "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)),
+                        }
+                    )
+                except OSError:
+                    continue
+            cur_rel = self._rel(target)
+            parent = self._rel(target.parent) if cur_rel else ""
+            return {
+                "ok": True,
+                "root": str(self._root),
+                "path": cur_rel,
+                "parent": parent,
+                "entries": entries[:200],
+            }
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def read_file(self, rel_path: str) -> tuple[bool, bytes | str, str]:
+        try:
+            target = self._resolve(rel_path)
+            if not target.exists() or not target.is_file():
+                return False, "FILE NOT FOUND", ""
+            if target.stat().st_size > self.MAX_UPLOAD_BYTES:
+                return False, "FILE TOO LARGE (>10MB)", ""
+            return True, target.read_bytes(), target.name
+        except (ValueError, OSError) as exc:
+            return False, str(exc), ""
+
+    def upload_file(self, rel_dir: str, filename: str, content_b64: str) -> dict[str, Any]:
+        safe_name = Path(filename or "").name.strip()
+        if not safe_name or safe_name in (".", ".."):
+            return {"ok": False, "error": "INVALID FILENAME"}
+        try:
+            raw = base64.b64decode(content_b64.encode("ascii"), validate=True)
+            if len(raw) > self.MAX_UPLOAD_BYTES:
+                return {"ok": False, "error": "FILE EXCEEDS 10MB LIMIT"}
+            dest_dir = self._resolve(rel_dir)
+            if not dest_dir.is_dir():
+                return {"ok": False, "error": "TARGET DIR NOT FOUND"}
+            dest = self._resolve(f"{self._rel(dest_dir)}/{safe_name}")
+            dest.write_bytes(raw)
+            return {"ok": True, "message": f"UPLOADED {safe_name}", "path": self._rel(dest)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def mkdir(self, rel_dir: str, name: str) -> dict[str, Any]:
+        safe_name = Path(name or "").name.strip()
+        if not safe_name or safe_name in (".", ".."):
+            return {"ok": False, "error": "INVALID FOLDER NAME"}
+        try:
+            dest = self._resolve(f"{rel_dir}/{safe_name}" if rel_dir else safe_name)
+            dest.mkdir(parents=False, exist_ok=False)
+            return {"ok": True, "message": f"CREATED {safe_name}", "path": self._rel(dest)}
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def delete(self, rel_path: str) -> dict[str, Any]:
+        try:
+            target = self._resolve(rel_path)
+            if target == self._root.resolve():
+                return {"ok": False, "error": "CANNOT DELETE ROOT"}
+            if target.is_dir():
+                target.rmdir()
+            elif target.exists():
+                target.unlink()
+            else:
+                return {"ok": False, "error": "NOT FOUND"}
+            return {"ok": True, "message": f"DELETED {target.name}"}
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+
+class WebTerminalManager:
+    """Interactive Web Shell with persistent working directory + optional ttyd full-PTY detection."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cwd = Path("/home/pi") if IS_ALPINE and Path("/home/pi").exists() else BASE_DIR.parent
+
+    def _port_open(self, port: int) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                return True
+        except OSError:
+            return False
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "cwd": str(self._cwd),
+            "ttyd_active": IS_ALPINE and self._port_open(7681),
+            "ttyd_port": 7681,
+            "shell": "/bin/sh" if IS_LINUX else "preview",
+        }
+
+    def execute(self, command: str) -> dict[str, Any]:
+        cmd = (command or "").strip()
+        if not cmd:
+            return {"ok": True, "cwd": str(self._cwd), "output": "", "code": 0}
+
+        with self._lock:
+            # Handle built-in `cd` so the web shell keeps directory state across commands
+            if cmd == "cd" or cmd.startswith("cd "):
+                arg = cmd[2:].strip() or ("/home/pi" if IS_ALPINE else str(BASE_DIR.parent))
+                target = Path(arg).expanduser()
+                if not target.is_absolute():
+                    target = (self._cwd / target).resolve()
+                else:
+                    target = target.resolve()
+                if target.exists() and target.is_dir():
+                    self._cwd = target
+                    return {"ok": True, "cwd": str(self._cwd), "output": "", "code": 0}
+                return {"ok": False, "cwd": str(self._cwd), "output": f"cd: {arg}: No such directory\n", "code": 1}
+
+            if not IS_LINUX:
+                # Safe Windows Preview simulation
+                if cmd in ("ls", "ls -la"):
+                    names = sorted(p.name for p in self._cwd.iterdir())[:40]
+                    return {"ok": True, "cwd": str(self._cwd), "output": "  ".join(names) + "\n", "code": 0}
+                if cmd == "pwd":
+                    return {"ok": True, "cwd": str(self._cwd), "output": f"{self._cwd}\n", "code": 0}
+                if cmd in ("uname -a", "whoami"):
+                    return {"ok": True, "cwd": str(self._cwd), "output": "dotcore-pi3 aarch64 Alpine Linux (PREVIEW)\n", "code": 0}
+                return {
+                    "ok": True,
+                    "cwd": str(self._cwd),
+                    "output": f"[PREVIEW SHELL] Executed: {cmd}\n",
+                    "code": 0,
+                }
+
+            try:
+                proc = subprocess.run(
+                    ["/bin/sh", "-c", cmd],
+                    cwd=str(self._cwd),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                out = (proc.stdout or "") + (proc.stderr or "")
+                if len(out) > 24000:
+                    out = out[:24000] + "\n... [OUTPUT TRUNCATED]\n"
+                return {"ok": proc.returncode == 0, "cwd": str(self._cwd), "output": out, "code": proc.returncode}
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "cwd": str(self._cwd), "output": "[TIMEOUT AFTER 15S]\n", "code": 124}
+            except OSError as exc:
+                return {"ok": False, "cwd": str(self._cwd), "output": f"{exc}\n", "code": 1}
+
+
+class WaylandScreenManager:
+    """Bridges live Wayland (labwc) HDMI screen to Web via wayvnc (:5900) + grim frame capture."""
+
+    def _port_open(self, port: int) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                return True
+        except OSError:
+            return False
+
+    def status(self) -> dict[str, Any]:
+        sess = detect_wayland_session()
+        return {
+            "ok": True,
+            "wayland_display": sess["display"],
+            "wayvnc_active": IS_LINUX and self._port_open(5900),
+            "wayvnc_port": 5900,
+            "grim_available": IS_LINUX and bool(shutil.which("grim")),
+            "input_available": IS_LINUX and bool(shutil.which("wtype") or shutil.which("ydotool")),
+        }
+
+    def capture_frame(self) -> tuple[bool, bytes, str]:
+        """Return (ok, image_bytes, content_type) of the live HDMI Wayland screen."""
+        if IS_LINUX and shutil.which("grim"):
+            tmp_path = Path(tempfile.gettempdir()) / f"dotcore-screen-{os.getpid()}.jpg"
+            try:
+                proc = spawn_in_wayland(["grim", "-t", "jpeg", "-q", "65", str(tmp_path)], capture=True, timeout=4.0)
+                if isinstance(proc, subprocess.CompletedProcess) and proc.returncode == 0 and tmp_path.exists():
+                    data = tmp_path.read_bytes()
+                    tmp_path.unlink(missing_ok=True)
+                    return True, data, "image/jpeg"
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+        # Clean industrial SVG frame when grim is not installed or running in Preview
+        ts = time.strftime("%H:%M:%S")
+        note = "WAYLAND LIVE CAPTURE READY (INSTALL GRIM / WAYVNC)" if IS_LINUX else "PREVIEW MODE // HDMI WAYLAND MIRROR"
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540">'
+            '<rect width="960" height="540" fill="#000000"/>'
+            '<rect x="24" y="24" width="912" height="492" fill="#0D0D0D" stroke="#333333" stroke-width="1"/>'
+            '<text x="480" y="240" fill="#FFFFFF" font-family="monospace" font-size="24" text-anchor="middle">DOTCORE OS // HDMI WAYLAND STREAM</text>'
+            f'<text x="480" y="280" fill="#999999" font-family="monospace" font-size="14" text-anchor="middle">{note}</text>'
+            f'<text x="480" y="315" fill="#4A9E5C" font-family="monospace" font-size="13" text-anchor="middle">SYNC FRAME @ {ts} // VNC PORT 5900</text>'
+            "</svg>"
+        ).encode("utf-8")
+        return True, svg, "image/svg+xml"
+
+    def send_input(self, action: str, text: str = "") -> dict[str, Any]:
+        """Send keyboard text or labwc window shortcut to the live Wayland session."""
+        if not IS_LINUX:
+            return {"ok": True, "message": f"PREVIEW INPUT // {action}"}
+        if action == "type" and text:
+            if shutil.which("wtype"):
+                spawn_in_wayland(["wtype", text[:200]])
+                return {"ok": True, "message": "SENT TEXT TO WAYLAND"}
+            return {"ok": False, "error": "WTYPE NOT INSTALLED"}
+        if action == "key" and text:
+            key_map = {
+                "Return": ["-k", "Return"],
+                "Escape": ["-k", "Escape"],
+                "BackSpace": ["-k", "BackSpace"],
+                "Tab": ["-k", "Tab"],
+                "Alt+F4": ["-M", "alt", "-k", "F4", "-m", "alt"],
+                "Super+Home": ["-M", "logo", "-k", "Home", "-m", "logo"],
+                "Super+Return": ["-M", "logo", "-k", "Return", "-m", "logo"],
+            }
+            args = key_map.get(text)
+            if args and shutil.which("wtype"):
+                spawn_in_wayland(["wtype", *args])
+                return {"ok": True, "message": f"KEY // {text}"}
+            return {"ok": False, "error": "KEY UNSUPPORTED OR WTYPE MISSING"}
+        return {"ok": False, "error": "INVALID INPUT ACTION"}
+
+
+FILES = FileExplorerManager()
+TERM = WebTerminalManager()
+SCREEN = WaylandScreenManager()
+
+
 class TelemetryCollector:
     """Reads real Linux/RPi3B+ metrics + maintains synchronized UI state across displays."""
 
@@ -1290,27 +1627,29 @@ class TelemetryCollector:
         )
         return {"ok": ok, "id": svc_id, "active": new_state, "message": state_txt, "tts": tts_res}
 
-    def launch_app(self, config: dict[str, Any], app_id: str) -> dict[str, Any]:
+    def launch_app(self, config: dict[str, Any], app_id: str, target: str = "both") -> dict[str, Any]:
         app = next((a for a in config.get("apps", []) if a["id"] == app_id), None)
         if not app:
             return {"ok": False, "error": f"UNKNOWN APP: {app_id}"}
 
+        target = target if target in ("both", "hdmi", "web") else "both"
+        launch_hdmi = target in ("both", "hdmi")
+
         # Trigger synchronized GPU-composited launch transition across HDMI + web displays
-        BROKER.publish(
-            "launch_transition",
-            {"id": app_id, "name": app["name"], "subtitle": app.get("subtitle", "WAYLAND SURFACE")},
-        )
+        if launch_hdmi:
+            BROKER.publish(
+                "launch_transition",
+                {"id": app_id, "name": app["name"], "subtitle": app.get("subtitle", "WAYLAND SURFACE")},
+            )
 
         cmd = app.get("command", [])
-        if IS_LINUX and cmd and shutil.which(cmd[0]):
+        if not launch_hdmi:
+            msg = f"WEB OPEN // {app['name']}"
+            ok = True
+        elif IS_LINUX and cmd and shutil.which(cmd[0]):
             try:
-                subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                msg = f"LAUNCHED {app['name']}"
+                spawn_in_wayland(cmd)
+                msg = f"LAUNCHED {app['name']} ({target.upper()})"
                 ok = True
             except OSError as exc:
                 msg = f"ERROR: {exc}"
@@ -1326,7 +1665,17 @@ class TelemetryCollector:
         self._broadcast_state_change(
             "state_dirty", {"reason": "app", "status": msg, "tts": tts_res}
         )
-        return {"ok": ok, "id": app_id, "message": msg, "url": app.get("url"), "tts": tts_res}
+        return {
+            "ok": ok,
+            "id": app_id,
+            "target": target,
+            "web_mode": app.get("web_mode", "screen"),
+            "web_port": app.get("web_port"),
+            "web_path": app.get("web_path", "/"),
+            "url": app.get("url"),
+            "message": msg,
+            "tts": tts_res,
+        }
 
     def run_script(self, config: dict[str, Any], script_id: str) -> dict[str, Any]:
         script = next((s for s in config.get("custom_scripts", []) if s["id"] == script_id), None)
@@ -1786,6 +2135,52 @@ class LauncherHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/wifi/scan":
             self._send_json(WIFI.scan())
             return
+        if parsed.path == "/api/terminal/status":
+            self._send_json(TERM.status())
+            return
+        if parsed.path == "/api/screen/status":
+            self._send_json(SCREEN.status())
+            return
+        if parsed.path in ("/api/files/list", "/api/files/download", "/api/screen/frame"):
+            auth_token = self.headers.get("X-DotCore-Token") or ""
+            if not AUTH.is_valid(auth_token):
+                self._send_json(
+                    {"ok": False, "auth_required": True, "error": "PASSWORD REQUIRED"},
+                    HTTPStatus.UNAUTHORIZED,
+                )
+                return
+            qs = parse_qs(parsed.query)
+            if parsed.path == "/api/files/list":
+                rel = qs.get("path", [""])[0]
+                res = FILES.list_dir(rel)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/files/download":
+                rel = qs.get("path", [""])[0]
+                ok, payload, fname = FILES.read_file(rel)
+                if not ok or not isinstance(payload, bytes):
+                    self._send_json({"ok": False, "error": str(payload)}, HTTPStatus.BAD_REQUEST)
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if parsed.path == "/api/screen/frame":
+                ok, img_bytes, ctype = SCREEN.capture_frame()
+                if not ok:
+                    self._send_json({"ok": False, "error": "CAPTURE FAILED"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(img_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(img_bytes)
+                return
         if parsed.path == "/api/health":
             self._send_json(
                 {
@@ -1824,8 +2219,13 @@ class LauncherHandler(SimpleHTTPRequestHandler):
             "/api/wifi/connect",
             "/api/wifi/disconnect",
             "/api/wifi/hotspot",
+            "/api/files/upload",
+            "/api/files/mkdir",
+            "/api/files/delete",
+            "/api/terminal/exec",
+            "/api/screen/input",
         }
-        is_protected_app = parsed.path == "/api/apps/launch" and str(body.get("id")) == "terminal"
+        is_protected_app = parsed.path == "/api/apps/launch" and str(body.get("id")) in ("terminal", "files")
         if (parsed.path in protected_paths or is_protected_app) and not AUTH.is_valid(auth_token):
             self._send_json(
                 {"ok": False, "auth_required": True, "error": "PASSWORD REQUIRED"},
@@ -1864,7 +2264,11 @@ class LauncherHandler(SimpleHTTPRequestHandler):
             return
 
         if parsed.path == "/api/apps/launch":
-            res = COLLECTOR.launch_app(config, str(body.get("id", "")))
+            res = COLLECTOR.launch_app(
+                config,
+                str(body.get("id", "")),
+                target=str(body.get("target", "both")).lower(),
+            )
             self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
             return
 
@@ -1929,6 +2333,35 @@ class LauncherHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/wifi/hotspot":
             res = WIFI.save_hotspot_config(body)
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/files/upload":
+            res = FILES.upload_file(
+                str(body.get("path", "")),
+                str(body.get("filename", "")),
+                str(body.get("content_b64", "")),
+            )
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/files/mkdir":
+            res = FILES.mkdir(str(body.get("path", "")), str(body.get("name", "")))
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/files/delete":
+            res = FILES.delete(str(body.get("path", "")))
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/terminal/exec":
+            res = TERM.execute(str(body.get("command", "")))
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/screen/input":
+            res = SCREEN.send_input(str(body.get("action", "")), str(body.get("text", "")))
             self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
             return
 

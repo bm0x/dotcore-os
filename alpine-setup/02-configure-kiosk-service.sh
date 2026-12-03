@@ -122,6 +122,10 @@ cat > "${LABWC_DIR}/autostart" <<'EOF'
 command -v pipewire >/dev/null 2>&1 && pipewire &
 command -v wireplumber >/dev/null 2>&1 && wireplumber &
 
+# Dual-environment remote Wayland screen (wayvnc :5900) & full-PTY web shell (ttyd :7681)
+command -v wayvnc >/dev/null 2>&1 && wayvnc 0.0.0.0 5900 >/tmp/dotcore-wayvnc.log 2>&1 &
+command -v ttyd >/dev/null 2>&1 && ttyd -p 7681 -W /bin/sh >/tmp/dotcore-ttyd.log 2>&1 &
+
 # Self-healing fallback: ensure local telemetry backend is listening on 127.0.0.1:8080
 if ! curl -fsS --max-time 1 http://127.0.0.1:8080/api/health >/dev/null 2>&1; then
   sleep 1

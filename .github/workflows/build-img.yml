@@ -217,7 +217,26 @@ jobs:
               b'Content-Length: 2\r\nConnection: close\r\n\r\n{}'
           )
           assert r_unauth.startswith(b"HTTP/1.1 401 ") and b'"auth_required": true' in r_unauth
-          print("CI SUITE PASSED | Events & Full HTTP Handler verified:", events_q1)
+
+          # Dual-environment Workspace E2E (Files, Terminal, Screen & target=web/both)
+          tok = server.AUTH.verify_and_issue("alpine")["token"]
+          r_flist = _call_http(
+              f"GET /api/files/list?path= HTTP/1.1\r\nHost: dotcore.os\r\nX-DotCore-Token: {tok}\r\nConnection: close\r\n\r\n".encode()
+          )
+          assert r_flist.startswith(b"HTTP/1.1 200 ") and b'"entries":' in r_flist
+          r_flist_unauth = _call_http(b"GET /api/files/list?path= HTTP/1.1\r\nHost: dotcore.os\r\nConnection: close\r\n\r\n")
+          assert r_flist_unauth.startswith(b"HTTP/1.1 401 ")
+          t_body = b'{"command":"pwd"}'
+          r_term = _call_http(
+              f"POST /api/terminal/exec HTTP/1.1\r\nHost: dotcore.os\r\nX-DotCore-Token: {tok}\r\nContent-Type: application/json\r\nContent-Length: {len(t_body)}\r\nConnection: close\r\n\r\n".encode()
+              + t_body
+          )
+          assert r_term.startswith(b"HTTP/1.1 200 ") and b'"ok": true' in r_term
+          r_scr = _call_http(
+              f"GET /api/screen/frame HTTP/1.1\r\nHost: dotcore.os\r\nX-DotCore-Token: {tok}\r\nConnection: close\r\n\r\n".encode()
+          )
+          assert r_scr.startswith(b"HTTP/1.1 200 ") and (b"image/svg+xml" in r_scr or b"image/jpeg" in r_scr)
+          print("CI SUITE PASSED | Events, Wi-Fi, Workspace & Full HTTP Handler verified:", events_q1)
           PY
 
   # ============================================================================

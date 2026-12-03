@@ -246,9 +246,19 @@
     <main class="view" id="view-apps">
       <section class="section-head">
         <div>
-          <span class="mono-label muted">WAYLAND // LABWC SESSION</span>
+          <span class="mono-label muted">DUAL ENVIRONMENT // WAYLAND + WEB</span>
           <h1 class="display-title">APPLICATIONS</h1>
         </div>
+        <div class="apps-toolbar">
+          <div class="segmented-control" id="app-target-filter" title="App Launch Target">
+            <button class="seg-opt is-active" data-target="both">BOTH</button>
+            <button class="seg-opt" data-target="hdmi">HDMI</button>
+            <button class="seg-opt" data-target="web">WEB</button>
+          </div>
+          <button type="button" class="pill-btn-secondary" id="open-live-screen-btn">LIVE SCREEN</button>
+        </div>
+      </section>
+      <div class="apps-filter-row">
         <div class="segmented-control" id="app-filter">
           <button class="seg-opt is-active" data-cat="ALL">ALL</button>
           <button class="seg-opt" data-cat="DESKTOP">DESKTOP</button>
@@ -256,7 +266,7 @@
           <button class="seg-opt" data-cat="ENTERTAINMENT">RETRO</button>
           <button class="seg-opt" data-cat="SERVER">HOME / OPS</button>
         </div>
-      </section>
+      </div>
       <section class="full-apps-grid" id="all-apps-grid"></section>
     </main>
 
@@ -493,6 +503,93 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- DUAL-ENVIRONMENT WORKSPACE MODAL (Web Terminal / Web Files / Live Wayland Screen) -->
+  <div class="modal-backdrop" id="workspace-modal" hidden>
+    <div class="modal-dialog workspace-dialog" role="dialog" aria-modal="true" aria-labelledby="ws-title">
+      <div class="modal-head">
+        <div class="ws-head-left">
+          <span class="mono-label" id="ws-title">WORKSPACE // WEB + WAYLAND</span>
+          <div class="segmented-control" id="ws-tabs">
+            <button type="button" class="seg-opt is-active" data-ws="terminal">TERMINAL</button>
+            <button type="button" class="seg-opt" data-ws="files">FILES</button>
+            <button type="button" class="seg-opt" data-ws="screen">LIVE SCREEN</button>
+          </div>
+        </div>
+        <button type="button" class="ghost-link" id="ws-close-btn">[ X ]</button>
+      </div>
+
+      <!-- PANE 1: WEB TERMINAL -->
+      <section class="ws-pane" id="ws-pane-terminal">
+        <div class="ws-subbar">
+          <span class="mono-label muted" id="ws-term-cwd">/home/pi</span>
+          <div class="ws-quick-btns">
+            <button type="button" class="ghost-link" data-term-cmd="ls -la">LS</button>
+            <button type="button" class="ghost-link" data-term-cmd="df -h">DISK</button>
+            <button type="button" class="ghost-link" data-term-cmd="ip -br a">NET</button>
+            <button type="button" class="ghost-link" data-term-cmd="rc-status">SERVICES</button>
+            <button type="button" class="ghost-link" id="ws-term-clear">CLEAR</button>
+            <a class="ghost-link" id="ws-ttyd-link" href="#" target="_blank" rel="noopener" hidden>FULL PTY ↗</a>
+          </div>
+        </div>
+        <pre class="ws-term-output" id="ws-term-output">DOTCORE OS WEB SHELL READY. TYPE A COMMAND BELOW.</pre>
+        <form class="ws-term-form" id="ws-term-form">
+          <span class="mono-label muted">$</span>
+          <input
+            type="text"
+            id="ws-term-input"
+            class="command-input"
+            placeholder="ENTER SHELL COMMAND..."
+            autocomplete="off"
+          />
+          <button type="submit" class="pill-btn-primary">RUN</button>
+        </form>
+      </section>
+
+      <!-- PANE 2: WEB FILE EXPLORER -->
+      <section class="ws-pane" id="ws-pane-files" hidden>
+        <div class="ws-subbar">
+          <span class="mono-label muted" id="ws-files-path">/home/pi</span>
+          <div class="ws-quick-btns">
+            <button type="button" class="ghost-link" id="ws-files-up">↑ UP</button>
+            <button type="button" class="ghost-link" id="ws-files-mkdir">+ DIR</button>
+            <button type="button" class="ghost-link" id="ws-files-upload-btn">↑ UPLOAD</button>
+            <input type="file" id="ws-files-upload-input" hidden />
+            <button type="button" class="ghost-link" id="ws-files-refresh">REFRESH</button>
+          </div>
+        </div>
+        <div class="ws-files-list" id="ws-files-list"></div>
+      </section>
+
+      <!-- PANE 3: LIVE WAYLAND HDMI SCREEN -->
+      <section class="ws-pane" id="ws-pane-screen" hidden>
+        <div class="ws-subbar">
+          <span class="mono-label muted" id="ws-screen-meta">WAYLAND STREAM // CONNECTING...</span>
+          <div class="ws-quick-btns">
+            <button type="button" class="ghost-link" id="ws-screen-toggle">PAUSE</button>
+            <button type="button" class="ghost-link" id="ws-screen-refresh">FRAME</button>
+            <button type="button" class="ghost-link" data-ws-key="Super+Home">HOME</button>
+            <button type="button" class="ghost-link" data-ws-key="Alt+F4">CLOSE APP</button>
+            <button type="button" class="ghost-link" data-ws-key="Super+Return">TERM</button>
+          </div>
+        </div>
+        <div class="ws-screen-stage">
+          <img id="ws-screen-img" alt="Live Wayland HDMI Screen" />
+        </div>
+        <form class="ws-term-form" id="ws-screen-type-form">
+          <span class="mono-label muted">KEY</span>
+          <input
+            type="text"
+            id="ws-screen-type-input"
+            class="command-input"
+            placeholder="TYPE TEXT TO ACTIVE HDMI WAYLAND APP..."
+            autocomplete="off"
+          />
+          <button type="submit" class="pill-btn-secondary">SEND</button>
+        </form>
+      </section>
+    </div>
   </div>
 
   <!-- LAUNCH TRANSITION CURTAIN (Bridges Web UI <-> Native Wayland App Handoff) -->
