@@ -191,11 +191,9 @@ set -eu
 
 ALPINE_VER=$(cut -d. -f1,2 /etc/alpine-release)
 cat > /etc/apk/repositories <<REPO
-${ALPINE_MIRROR}/v${ALPINE_VER}/main
-${ALPINE_MIRROR}/v${ALPINE_VER}/community
+${CFG_ALPINE_MIRROR}/v${ALPINE_VER}/main
+${CFG_ALPINE_MIRROR}/v${ALPINE_VER}/community
 REPO
-# Expand ALPINE_MIRROR cleanly
-sed -i "s|\${ALPINE_MIRROR}|${CFG_ALPINE_MIRROR}|g" /etc/apk/repositories
 
 apk update
 
