@@ -78,12 +78,20 @@ do
   fi
 done
 
-echo "[VERIFY 5/8] Verifying ext4 driver inside initramfs-rpi..."
-EXT4_COUNT=$( (gzip -dc "${VERIFY_MNT}/boot/initramfs-rpi" 2>/dev/null || zstd -dc "${VERIFY_MNT}/boot/initramfs-rpi" 2>/dev/null) | cpio -t 2>/dev/null | grep -c "ext4" || true )
-if [[ "${EXT4_COUNT}" -lt 1 ]]; then
-  echo "[FAIL] initramfs-rpi does not contain ext4 module!"
+echo "[VERIFY 5/8] Verifying bootable initramfs-rpi (/init) & ext4 kernel support..."
+INIT_COUNT=$( (gzip -dc "${VERIFY_MNT}/boot/initramfs-rpi" 2>/dev/null || zstd -dc "${VERIFY_MNT}/boot/initramfs-rpi" 2>/dev/null) | cpio -t 2>/dev/null | grep -cE '^init$' || true )
+if [[ "${INIT_COUNT}" -lt 1 ]]; then
+  echo "[FAIL] initramfs-rpi is invalid or missing /init!"
   exit 1
 fi
+
+EXT4_BUILTIN=$(grep -hc 'CONFIG_EXT4_FS=y' "${VERIFY_MNT}"/boot/config-*-rpi 2>/dev/null | awk '{s+=$1} END{print s+0}')
+EXT4_MOD=$( (gzip -dc "${VERIFY_MNT}/boot/initramfs-rpi" 2>/dev/null || zstd -dc "${VERIFY_MNT}/boot/initramfs-rpi" 2>/dev/null) | cpio -t 2>/dev/null | grep -c "ext4" || true )
+if [[ "${EXT4_BUILTIN}" -lt 1 && "${EXT4_MOD}" -lt 1 ]]; then
+  echo "[FAIL] Neither built-in CONFIG_EXT4_FS=y nor ext4 initramfs module found!"
+  exit 1
+fi
+echo "  -> initramfs-rpi valid (/init present) | ext4 built-in=${EXT4_BUILTIN}, module=${EXT4_MOD}"
 
 echo "[VERIFY 6/8] Verifying UUID match between p2, cmdline.txt, and /etc/fstab..."
 grep -F "root=UUID=${ROOT_UUID}" "${VERIFY_MNT}/boot/cmdline.txt" >/dev/null
