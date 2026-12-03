@@ -325,6 +325,111 @@
         </article>
       </div>
 
+      <!-- WI-FI CLIENT (STA) & CONCURRENT AP+STA / DUAL-RADIO HOTSPOT -->
+      <section class="ota-section">
+        <div class="two-col-grid">
+          <article class="bento-tile">
+            <div class="tile-header">
+              <span class="mono-label">WI-FI CLIENT // STA (WLAN0)</span>
+              <span class="mono-label" id="wifi-sta-badge">[CHECKING]</span>
+            </div>
+
+            <div class="stat-rows" id="wifi-sta-rows"></div>
+            <div class="thin-divider"></div>
+
+            <div class="tile-header">
+              <span class="mono-label muted">NEARBY NETWORKS</span>
+              <button type="button" class="ghost-link" id="wifi-scan-btn">SCAN →</button>
+            </div>
+            <div class="wifi-scan-list" id="wifi-scan-list">
+              <div class="mono-label muted">TAP SCAN TO LIST 2.4 / 5 GHZ NETWORKS</div>
+            </div>
+
+            <form class="ota-form" id="wifi-connect-form">
+              <div class="field-row">
+                <label class="field-group">
+                  <span class="mono-label muted">WI-FI SSID</span>
+                  <input
+                    type="text"
+                    id="wifi-ssid-input"
+                    class="command-input"
+                    placeholder="NETWORK NAME"
+                    autocomplete="off"
+                  />
+                </label>
+                <label class="field-group">
+                  <span class="mono-label muted">PASSWORD (WPA2)</span>
+                  <input
+                    type="password"
+                    id="wifi-pass-input"
+                    class="command-input"
+                    placeholder="8-63 CHARS OR BLANK"
+                    autocomplete="off"
+                  />
+                </label>
+              </div>
+              <div class="ota-actions">
+                <button type="submit" class="pill-btn-primary" id="wifi-connect-btn">CONNECT + KEEP AP</button>
+                <button type="button" class="pill-btn-secondary" id="wifi-disconnect-btn">DISCONNECT</button>
+              </div>
+            </form>
+          </article>
+
+          <article class="bento-tile">
+            <div class="tile-header">
+              <span class="mono-label">HOTSPOT // AP+STA &amp; DUAL-RADIO</span>
+              <span class="mono-label" id="wifi-ap-badge">[AP+STA]</span>
+            </div>
+
+            <div class="stat-rows" id="wifi-ap-rows"></div>
+            <div class="thin-divider"></div>
+
+            <form class="ota-form" id="hotspot-config-form">
+              <div class="field-row">
+                <label class="field-group">
+                  <span class="mono-label muted">HOTSPOT SSID</span>
+                  <input
+                    type="text"
+                    id="hs-ssid-input"
+                    class="command-input"
+                    placeholder="DotCore-OS"
+                    autocomplete="off"
+                  />
+                </label>
+                <label class="field-group">
+                  <span class="mono-label muted">NEW PASSWORD (OPTIONAL)</span>
+                  <input
+                    type="password"
+                    id="hs-pass-input"
+                    class="command-input"
+                    placeholder="KEEP CURRENT"
+                    autocomplete="off"
+                  />
+                </label>
+              </div>
+
+              <div class="wifi-toggle-row">
+                <span class="mono-label muted">CONCURRENT AP+STA (UAP0 / WLAN1)</span>
+                <button type="button" class="service-toggle-btn is-on" id="hs-concurrent-btn" aria-pressed="true">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </button>
+              </div>
+
+              <div class="wifi-toggle-row">
+                <span class="mono-label muted">SHARE INTERNET OVER HOTSPOT (NAT)</span>
+                <button type="button" class="service-toggle-btn is-on" id="hs-nat-btn" aria-pressed="true">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </button>
+              </div>
+
+              <div class="ota-actions">
+                <button type="submit" class="pill-btn-primary">APPLY HOTSPOT</button>
+              </div>
+            </form>
+          </article>
+        </div>
+      </section>
+
       <!-- OTA UPDATES & INSTANT RECOVERY (GitHub Public / Private + Auto-Rollback) -->
       <section class="ota-section">
         <div class="two-col-grid">

@@ -521,6 +521,395 @@ class AuthManager:
 AUTH = AuthManager()
 
 
+class WifiManager:
+    """Manages client Wi-Fi (STA on wlan0) + concurrent AP+STA / Dual-Radio Hotspot."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._wpa_conf = Path("/etc/wpa_supplicant/wpa_supplicant.conf")
+        self._hotspot_env = Path("/etc/dotcore-hotspot.env")
+        self._hotspot_bin = "/usr/local/bin/dotcore-hotspot"
+        self._sim_sta: dict[str, Any] = {
+            "connected": True,
+            "ssid": "STUDIO-5G",
+            "ip": "192.168.1.42",
+            "channel": 36,
+            "band": "5GHz",
+            "signal_dbm": -52,
+            "iface": "wlan0",
+        }
+        self._sim_hotspot: dict[str, Any] = {
+            "active": True,
+            "mode": "AP+STA",
+            "iface": "uap0",
+            "ssid": "DotCore-OS",
+            "ip": "10.42.0.1",
+            "channel": 36,
+            "band": "5GHz",
+            "nat": True,
+            "concurrent": True,
+            "has_usb_wifi": False,
+        }
+
+    def _read_env_file(self) -> dict[str, str]:
+        data: dict[str, str] = {}
+        if not self._hotspot_env.exists():
+            return data
+        try:
+            for line in self._hotspot_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                data[k.strip()] = v.strip().strip('"').strip("'")
+        except OSError:
+            pass
+        return data
+
+    def _read_saved_ssid(self) -> str:
+        if not self._wpa_conf.exists():
+            return ""
+        try:
+            text = self._wpa_conf.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r'ssid="([^"]+)"', text)
+            return m.group(1) if m else ""
+        except OSError:
+            return ""
+
+    def _read_iface_ip(self, iface: str) -> str:
+        if not IS_LINUX:
+            return ""
+        try:
+            out = subprocess.check_output(
+                ["ip", "-4", "-o", "addr", "show", "dev", iface],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.5,
+            )
+            m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", out)
+            return m.group(1) if m else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    def status(self) -> dict[str, Any]:
+        if not IS_ALPINE:
+            with self._lock:
+                return {
+                    "ok": True,
+                    "sta": dict(self._sim_sta),
+                    "hotspot": dict(self._sim_hotspot),
+                    "saved_ssid": self._sim_sta.get("ssid", ""),
+                }
+
+        sta: dict[str, Any] = {
+            "connected": False,
+            "ssid": "",
+            "ip": self._read_iface_ip("wlan0"),
+            "channel": 0,
+            "band": "",
+            "signal_dbm": 0,
+            "iface": "wlan0",
+        }
+        try:
+            link_out = subprocess.check_output(
+                ["iw", "dev", "wlan0", "link"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2.0,
+            )
+            if "Connected to" in link_out:
+                sta["connected"] = True
+                m_ssid = re.search(r"SSID:\s*(.+)", link_out)
+                if m_ssid:
+                    sta["ssid"] = m_ssid.group(1).strip()
+                m_sig = re.search(r"signal:\s*(-?\d+)", link_out)
+                if m_sig:
+                    sta["signal_dbm"] = int(m_sig.group(1))
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        try:
+            info_out = subprocess.check_output(
+                ["iw", "dev", "wlan0", "info"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.5,
+            )
+            m_ch = re.search(r"channel\s+(\d+)", info_out)
+            if m_ch:
+                ch = int(m_ch.group(1))
+                sta["channel"] = ch
+                sta["band"] = "5GHz" if ch > 14 else "2.4GHz"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        env = self._read_env_file()
+        hs: dict[str, Any] = {
+            "active": False,
+            "mode": "OFF",
+            "iface": "wlan0",
+            "ssid": env.get("HOTSPOT_SSID", "DotCore-OS"),
+            "ip": env.get("HOTSPOT_IP", "10.42.0.1"),
+            "channel": 6,
+            "band": "2.4GHz",
+            "nat": env.get("HOTSPOT_NAT", "1") == "1",
+            "concurrent": env.get("HOTSPOT_CONCURRENT", "1") == "1",
+            "has_usb_wifi": Path("/sys/class/net/wlan1").exists(),
+        }
+        if Path(self._hotspot_bin).exists():
+            try:
+                out = subprocess.check_output(
+                    [self._hotspot_bin, "info"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2.0,
+                )
+                kv: dict[str, str] = {}
+                for line in out.splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                hs["active"] = kv.get("ACTIVE") == "1"
+                hs["mode"] = kv.get("MODE", "OFF")
+                hs["iface"] = kv.get("AP_IFACE", hs["iface"])
+                hs["ssid"] = kv.get("SSID", hs["ssid"])
+                hs["ip"] = kv.get("AP_IP", hs["ip"])
+                if kv.get("CHANNEL", "").isdigit():
+                    hs["channel"] = int(kv["CHANNEL"])
+                if kv.get("BAND"):
+                    hs["band"] = kv["BAND"]
+                if "NAT" in kv:
+                    hs["nat"] = kv["NAT"] == "1"
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        return {
+            "ok": True,
+            "sta": sta,
+            "hotspot": hs,
+            "saved_ssid": self._read_saved_ssid(),
+        }
+
+    def scan(self) -> dict[str, Any]:
+        if not IS_ALPINE:
+            return {
+                "ok": True,
+                "networks": [
+                    {"ssid": "STUDIO-5G", "signal": 88, "signal_dbm": -52, "band": "5GHz", "channel": 36, "secured": True},
+                    {"ssid": "HOME-2.4G", "signal": 74, "signal_dbm": -63, "band": "2.4GHz", "channel": 6, "secured": True},
+                    {"ssid": "GUEST-OPEN", "signal": 45, "signal_dbm": -78, "band": "2.4GHz", "channel": 11, "secured": False},
+                ],
+            }
+
+        raw = ""
+        for cmd in (["iw", "dev", "wlan0", "scan"], ["iw", "dev", "wlan0", "scan", "ap-force"]):
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+                if proc.returncode == 0 and proc.stdout.strip():
+                    raw = proc.stdout
+                    break
+            except (OSError, subprocess.SubprocessError):
+                continue
+
+        if not raw:
+            return {"ok": False, "error": "WIFI SCAN UNAVAILABLE", "networks": []}
+
+        by_ssid: dict[str, dict[str, Any]] = {}
+        cur: dict[str, Any] = {}
+
+        def commit(entry: dict[str, Any]) -> None:
+            ssid = entry.get("ssid", "").strip()
+            if not ssid or ssid.startswith("\\x00"):
+                return
+            dbm = int(entry.get("signal_dbm", -90))
+            pct = max(0, min(100, int((dbm + 95) * 2)))
+            prev = by_ssid.get(ssid)
+            if not prev or dbm > prev["signal_dbm"]:
+                by_ssid[ssid] = {
+                    "ssid": ssid,
+                    "signal": pct,
+                    "signal_dbm": dbm,
+                    "band": entry.get("band", "2.4GHz"),
+                    "channel": entry.get("channel", 0),
+                    "secured": bool(entry.get("secured", False)),
+                }
+
+        for line in raw.splitlines():
+            s = line.strip()
+            if s.startswith("BSS "):
+                if cur:
+                    commit(cur)
+                cur = {"secured": False, "signal_dbm": -90, "band": "2.4GHz", "channel": 0}
+            elif s.startswith("SSID:"):
+                cur["ssid"] = s[5:].strip()
+            elif s.startswith("signal:"):
+                m = re.search(r"(-?\d+)", s)
+                if m:
+                    cur["signal_dbm"] = int(m.group(1))
+            elif s.startswith("freq:"):
+                m = re.search(r"(\d+)", s)
+                if m:
+                    freq = int(m.group(1))
+                    cur["band"] = "5GHz" if freq >= 5000 else "2.4GHz"
+            elif s.startswith("* primary channel:") or s.startswith("DS Parameter set: channel"):
+                m = re.search(r"(\d+)$", s)
+                if m:
+                    cur["channel"] = int(m.group(1))
+            elif s.startswith("RSN:") or s.startswith("WPA:"):
+                cur["secured"] = True
+        if cur:
+            commit(cur)
+
+        nets = sorted(by_ssid.values(), key=lambda x: x["signal_dbm"], reverse=True)[:16]
+        return {"ok": True, "networks": nets}
+
+    def connect(self, ssid: str, password: str = "", keep_hotspot: bool = True) -> dict[str, Any]:
+        ssid = ssid.strip()
+        if not ssid or len(ssid) > 32 or any(c in ssid for c in ("\n", "\r", '"')):
+            return {"ok": False, "error": "INVALID SSID"}
+        if password and (len(password) < 8 or len(password) > 63 or any(c in password for c in ("\n", "\r"))):
+            return {"ok": False, "error": "PASSWORD MUST BE 8-63 CHARS"}
+
+        if not IS_ALPINE:
+            with self._lock:
+                self._sim_sta.update(
+                    {"connected": True, "ssid": ssid, "ip": "192.168.1.48", "channel": 6, "band": "2.4GHz", "signal_dbm": -54}
+                )
+                if keep_hotspot:
+                    self._sim_hotspot.update({"active": True, "mode": "AP+STA", "iface": "uap0", "channel": 6, "band": "2.4GHz", "nat": True})
+            BROKER.publish("state_dirty", {"reason": "wifi_connect", "status": f"WIFI // {ssid}"})
+            return {"ok": True, "message": f"CONNECTED TO {ssid}", "wifi": self.status()}
+
+        with self._lock:
+            # Build clean wpa_supplicant.conf
+            if password:
+                safe_pw = password.replace("\\", "\\\\").replace('"', '\\"')
+                net_block = f'network={{\n    ssid="{ssid}"\n    psk="{safe_pw}"\n    key_mgmt=WPA-PSK\n}}\n'
+                if shutil.which("wpa_passphrase"):
+                    try:
+                        p = subprocess.run(
+                            ["wpa_passphrase", ssid, password],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                            check=False,
+                        )
+                        if p.returncode == 0 and "psk=" in p.stdout:
+                            lines = [ln for ln in p.stdout.splitlines() if "#psk=" not in ln]
+                            net_block = "\n".join(lines) + "\n"
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            else:
+                net_block = f'network={{\n    ssid="{ssid}"\n    key_mgmt=NONE\n}}\n'
+
+            conf_text = (
+                "ctrl_interface=/var/run/wpa_supplicant\n"
+                "update_config=1\n"
+                "country=US\n\n"
+                + net_block
+            )
+            try:
+                self._wpa_conf.parent.mkdir(parents=True, exist_ok=True)
+                self._wpa_conf.write_text(conf_text, encoding="utf-8")
+                os.chmod(self._wpa_conf, 0o600)
+            except OSError as exc:
+                return {"ok": False, "error": f"WRITE FAILED: {exc}"}
+
+            # Stop standalone AP briefly so wlan0 can associate cleanly as STA
+            if Path(self._hotspot_bin).exists():
+                subprocess.run([self._hotspot_bin, "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+
+            subprocess.run(["ip", "link", "set", "wlan0", "up"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+            subprocess.run(["rc-service", "wpa_supplicant", "restart"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+            subprocess.run(["rc-service", "dhcpcd", "restart"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+
+            # Wait up to 8s for STA association before spinning up concurrent uap0
+            associated = False
+            for _ in range(16):
+                time.sleep(0.5)
+                try:
+                    out = subprocess.check_output(["iw", "dev", "wlan0", "link"], stderr=subprocess.DEVNULL, text=True, timeout=1.5)
+                    if "Connected to" in out:
+                        associated = True
+                        break
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+            if keep_hotspot and Path(self._hotspot_bin).exists():
+                subprocess.run([self._hotspot_bin, "start"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12, check=False)
+            elif not associated and Path(self._hotspot_bin).exists():
+                # Safety net: never leave the user locked out if client Wi-Fi failed
+                subprocess.run([self._hotspot_bin, "start"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12, check=False)
+
+        msg = f"WIFI CONNECTED // {ssid}" if associated else f"SAVED {ssid} (ASSOCIATING...)"
+        BROKER.publish("state_dirty", {"reason": "wifi_connect", "status": msg})
+        return {"ok": associated, "message": msg, "wifi": self.status()}
+
+    def disconnect(self) -> dict[str, Any]:
+        if not IS_ALPINE:
+            with self._lock:
+                self._sim_sta.update({"connected": False, "ssid": "", "ip": "", "channel": 0, "band": "", "signal_dbm": 0})
+                self._sim_hotspot.update({"mode": "STANDALONE", "iface": "wlan0", "channel": 6, "band": "2.4GHz", "nat": False})
+            BROKER.publish("state_dirty", {"reason": "wifi_disconnect", "status": "WIFI DISCONNECTED"})
+            return {"ok": True, "message": "WIFI DISCONNECTED", "wifi": self.status()}
+
+        with self._lock:
+            subprocess.run(["rc-service", "wpa_supplicant", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+            if self._wpa_conf.exists():
+                try:
+                    self._wpa_conf.unlink()
+                except OSError:
+                    pass
+            if Path(self._hotspot_bin).exists():
+                subprocess.run([self._hotspot_bin, "restart"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12, check=False)
+
+        BROKER.publish("state_dirty", {"reason": "wifi_disconnect", "status": "WIFI DISCONNECTED"})
+        return {"ok": True, "message": "WIFI DISCONNECTED", "wifi": self.status()}
+
+    def save_hotspot_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        env = self._read_env_file()
+        ssid = str(body.get("ssid", env.get("HOTSPOT_SSID", "DotCore-OS"))).strip()
+        password = str(body.get("password", "")).strip()
+        concurrent = bool(body.get("concurrent", env.get("HOTSPOT_CONCURRENT", "1") == "1"))
+        nat = bool(body.get("nat", env.get("HOTSPOT_NAT", "1") == "1"))
+
+        if not ssid or len(ssid) > 32 or any(c in ssid for c in ("\n", "\r", '"', "'", "$", "`")):
+            return {"ok": False, "error": "INVALID HOTSPOT SSID"}
+        if password and (len(password) < 8 or len(password) > 63 or any(c in password for c in ("\n", "\r", '"', "'", "$", "`"))):
+            return {"ok": False, "error": "HOTSPOT PASS MUST BE 8-63 CHARS"}
+
+        final_pass = password or env.get("HOTSPOT_PASS", "dotcore123")
+
+        if not IS_ALPINE:
+            with self._lock:
+                self._sim_hotspot["ssid"] = ssid
+                self._sim_hotspot["concurrent"] = concurrent
+                self._sim_hotspot["nat"] = nat
+            BROKER.publish("state_dirty", {"reason": "hotspot_config", "status": f"HOTSPOT // {ssid}"})
+            return {"ok": True, "message": "HOTSPOT CONFIG SAVED", "wifi": self.status()}
+
+        lines = [
+            f'HOTSPOT_SSID="{ssid}"',
+            f'HOTSPOT_PASS="{final_pass}"',
+            f'HOTSPOT_CONCURRENT={"1" if concurrent else "0"}',
+            f'HOTSPOT_NAT={"1" if nat else "0"}',
+        ]
+        try:
+            self._hotspot_env.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.chmod(self._hotspot_env, 0o600)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        if Path(self._hotspot_bin).exists() and body.get("apply", True):
+            subprocess.run([self._hotspot_bin, "restart"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12, check=False)
+
+        BROKER.publish("state_dirty", {"reason": "hotspot_config", "status": f"HOTSPOT // {ssid}"})
+        return {"ok": True, "message": "HOTSPOT UPDATED", "wifi": self.status()}
+
+
+WIFI = WifiManager()
+
+
 class TelemetryCollector:
     """Reads real Linux/RPi3B+ metrics + maintains synchronized UI state across displays."""
 
@@ -1155,6 +1544,7 @@ class TelemetryCollector:
             "media": self._read_media_linux() if IS_LINUX else None,
             "storage": self._read_storage(),
             "services": self.get_services(config),
+            "wifi": WIFI.status(),
         }
 
     def _get_slow(self, config: dict[str, Any]) -> dict[str, Any]:
@@ -1200,6 +1590,7 @@ class TelemetryCollector:
             "apps": config.get("apps", []),
             "custom_scripts": config.get("custom_scripts", []),
             "ota": slow["ota"],
+            "wifi": slow.get("wifi"),
             "last_action": dict(self._last_action),
         }
 
@@ -1313,6 +1704,12 @@ class LauncherHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/ota/status":
             self._send_json(OTA.status())
             return
+        if parsed.path == "/api/wifi/status":
+            self._send_json(WIFI.status())
+            return
+        if parsed.path == "/api/wifi/scan":
+            self._send_json(WIFI.scan())
+            return
         if parsed.path == "/api/health":
             self._send_json(
                 {
@@ -1348,6 +1745,9 @@ class LauncherHandler(SimpleHTTPRequestHandler):
             "/api/ota/config",
             "/api/ota/update",
             "/api/ota/rollback",
+            "/api/wifi/connect",
+            "/api/wifi/disconnect",
+            "/api/wifi/hotspot",
         }
         is_protected_app = parsed.path == "/api/apps/launch" and str(body.get("id")) == "terminal"
         if (parsed.path in protected_paths or is_protected_app) and not AUTH.is_valid(auth_token):
@@ -1429,6 +1829,30 @@ class LauncherHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/ota/rollback":
             res = OTA.rollback(body.get("id"))
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/wifi/scan":
+            res = WIFI.scan()
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/wifi/connect":
+            res = WIFI.connect(
+                ssid=str(body.get("ssid", "")),
+                password=str(body.get("password", "")),
+                keep_hotspot=bool(body.get("keep_hotspot", True)),
+            )
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/wifi/disconnect":
+            res = WIFI.disconnect()
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/wifi/hotspot":
+            res = WIFI.save_hotspot_config(body)
             self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
             return
 

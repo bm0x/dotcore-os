@@ -226,6 +226,7 @@ apk add --no-cache \
   dnsmasq \
   iproute2 \
   iw \
+  nftables \
   chrony \
   chrony-openrc \
   sudo \

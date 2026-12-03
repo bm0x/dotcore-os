@@ -61,7 +61,8 @@ apk add \
   hostapd \
   dnsmasq \
   iproute2 \
-  iw
+  iw \
+  nftables
 
 echo "[3/6] Installing optional desktop, audio, AirPlay, RetroArch & server apps..."
 for pkg in \

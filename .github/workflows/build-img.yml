@@ -165,6 +165,18 @@ jobs:
           server.BROKER.unsubscribe(q2)
           assert "event: state" in events_q1 and "event: state" not in events_q2
           assert "event: ui_sync" in events_q1 and "event: launch_transition" in events_q1
+
+          # Verify Wi-Fi AP+STA & Hotspot manager
+          w_stat = server.WIFI.status()
+          assert w_stat["ok"] and "sta" in w_stat and "hotspot" in w_stat
+          w_scan = server.WIFI.scan()
+          assert w_scan["ok"] and len(w_scan["networks"]) >= 1
+          w_conn = server.WIFI.connect("TEST-NET", "password123", keep_hotspot=True)
+          assert w_conn["ok"] and w_conn["wifi"]["sta"]["ssid"] == "TEST-NET"
+          w_hs = server.WIFI.save_hotspot_config({"ssid": "DotCore-Lab", "concurrent": True, "nat": True})
+          assert w_hs["ok"] and w_hs["wifi"]["hotspot"]["ssid"] == "DotCore-Lab"
+          w_disc = server.WIFI.disconnect()
+          assert w_disc["ok"] and not w_disc["wifi"]["sta"]["connected"]
           print("CI SUITE PASSED | Events verified:", events_q1)
           PY
 

@@ -1115,6 +1115,40 @@ button:focus-visible {
   color: var(--text-primary);
 }
 
+/* Wi-Fi Client + Concurrent AP+STA Settings */
+.wifi-scan-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.wifi-net-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  text-align: left;
+  transition: border-color var(--dur-micro) var(--ease-out);
+}
+
+.wifi-net-row:hover {
+  border-color: var(--text-display);
+}
+
+.wifi-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border);
+}
+
 /* Responsive (720p HDMI + Mobile Remote Control) */
 @media (max-width: 1100px) {
   .tile-hero { grid-column: span 7; }

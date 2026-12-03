@@ -41,6 +41,10 @@
   let lastSpecsSig = "";
   let lastOtaMetaSig = "";
   let lastOtaSnapsSig = "";
+  let lastWifiStaSig = "";
+  let lastWifiApSig = "";
+  let hsConcurrent = true;
+  let hsNat = true;
 
   const $ = (id) => document.getElementById(id);
 
@@ -709,7 +713,181 @@
         .join("");
     }
 
+    if (state.wifi) renderWifi(state.wifi);
     if (state.ota) renderOTA(state.ota);
+  }
+
+  function renderWifi(wifi) {
+    if (!wifi || !wifi.sta || !wifi.hotspot) return;
+    const { sta, hotspot: hs } = wifi;
+
+    const staBadge = $("wifi-sta-badge");
+    if (staBadge) {
+      staBadge.classList.remove("val-good", "val-warn", "val-hot");
+      if (sta.connected) {
+        staBadge.textContent = `[CONNECTED // ${sta.band || "WIFI"}]`;
+        staBadge.classList.add("val-good");
+      } else {
+        staBadge.textContent = "[DISCONNECTED]";
+      }
+    }
+
+    const staRows = [
+      ["CLIENT SSID", sta.connected ? sta.ssid : wifi.saved_ssid ? `${wifi.saved_ssid} (SAVED)` : "NONE"],
+      ["CLIENT IP", sta.ip || "---"],
+      ["BAND / CHANNEL", sta.channel ? `${sta.band || "2.4GHz"} // CH ${sta.channel}` : "---"],
+      ["SIGNAL", sta.connected && sta.signal_dbm ? `${sta.signal_dbm} DBM` : "---"],
+    ];
+    const staSig = staRows.map(([k, v]) => `${k}=${v}`).join("|");
+    if (staSig !== lastWifiStaSig && $("wifi-sta-rows")) {
+      lastWifiStaSig = staSig;
+      $("wifi-sta-rows").innerHTML = staRows
+        .map(
+          ([k, v]) =>
+            `<div class="stat-row"><span class="mono-label muted">${k}</span><span class="mono-val">${v}</span></div>`
+        )
+        .join("");
+    }
+
+    const apBadge = $("wifi-ap-badge");
+    if (apBadge) {
+      apBadge.classList.remove("val-good", "val-warn", "val-hot");
+      apBadge.textContent = `[${hs.mode || (hs.active ? "ACTIVE" : "OFF")}]`;
+      if (hs.active) apBadge.classList.add(hs.mode === "DUAL-RADIO" || hs.mode === "AP+STA" ? "val-good" : "val-warn");
+    }
+
+    const apRows = [
+      ["HOTSPOT SSID", hs.ssid || "DotCore-OS"],
+      ["AP INTERFACE", `${(hs.iface || "wlan0").toUpperCase()} (${hs.ip || "10.42.0.1"})`],
+      ["RADIO / CHANNEL", hs.active ? `${hs.band || "2.4GHz"} // CH ${hs.channel || 6}` : "INACTIVE"],
+      ["INTERNET SHARING", hs.nat ? "NAT ENABLED" : "LOCAL ONLY"],
+      ["USB DUAL-BAND", hs.has_usb_wifi ? "WLAN1 DETECTED" : "INTERNAL SINGLE-RADIO"],
+    ];
+    const apSig = apRows.map(([k, v]) => `${k}=${v}`).join("|");
+    if (apSig !== lastWifiApSig && $("wifi-ap-rows")) {
+      lastWifiApSig = apSig;
+      $("wifi-ap-rows").innerHTML = apRows
+        .map(
+          ([k, v]) =>
+            `<div class="stat-row"><span class="mono-label muted">${k}</span><span class="mono-val">${v}</span></div>`
+        )
+        .join("");
+    }
+
+    const hsSsidInput = $("hs-ssid-input");
+    if (hsSsidInput && document.activeElement !== hsSsidInput && hs.ssid && !hsSsidInput.value) {
+      hsSsidInput.value = hs.ssid;
+    }
+    if (typeof hs.concurrent === "boolean") {
+      hsConcurrent = hs.concurrent;
+      const btn = $("hs-concurrent-btn");
+      if (btn) {
+        btn.classList.toggle("is-on", hsConcurrent);
+        btn.setAttribute("aria-pressed", String(hsConcurrent));
+      }
+    }
+    if (typeof hs.nat === "boolean") {
+      hsNat = hs.nat;
+      const btn = $("hs-nat-btn");
+      if (btn) {
+        btn.classList.toggle("is-on", hsNat);
+        btn.setAttribute("aria-pressed", String(hsNat));
+      }
+    }
+  }
+
+  async function scanWifi() {
+    const list = $("wifi-scan-list");
+    if (!list) return;
+    setStatus("SCANNING WI-FI...");
+    list.innerHTML = '<div class="mono-label muted">SCANNING 2.4 / 5 GHZ SPECTRUM...</div>';
+    try {
+      const res = await fetch("/api/wifi/scan", { cache: "no-store" });
+      const data = await res.json();
+      const nets = data.networks || [];
+      if (!nets.length) {
+        list.innerHTML = '<div class="mono-label muted">NO NETWORKS FOUND</div>';
+        setStatus(data.error || "NO NETWORKS FOUND", "alert");
+        return;
+      }
+      list.innerHTML = "";
+      nets.forEach((n) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "wifi-net-row";
+        btn.innerHTML = `
+          <div class="service-meta">
+            <span class="mono-val">${n.ssid}</span>
+            <span class="mono-label muted">${n.band} // CH ${n.channel || "-"} // ${n.secured ? "WPA2" : "OPEN"}</span>
+          </div>
+          <span class="mono-label ${n.signal >= 65 ? "val-good" : n.signal >= 40 ? "val-warn" : "muted"}">${n.signal}%</span>
+        `;
+        btn.addEventListener("click", () => {
+          $("wifi-ssid-input").value = n.ssid;
+          $("wifi-pass-input").focus();
+          setStatus(`SELECTED // ${n.ssid}`);
+        });
+        list.appendChild(btn);
+      });
+      setStatus(`FOUND ${nets.length} NETWORKS`, "ok");
+    } catch (_) {
+      list.innerHTML = '<div class="mono-label muted">SCAN FAILED</div>';
+      setStatus("ERROR: WIFI SCAN FAIL", "alert");
+    }
+  }
+
+  async function connectWifi(e) {
+    e.preventDefault();
+    const ssid = ($("wifi-ssid-input")?.value || "").trim();
+    const password = $("wifi-pass-input")?.value || "";
+    if (!ssid) {
+      setStatus("ENTER WI-FI SSID", "alert");
+      return;
+    }
+    setStatus(`CONNECTING ${ssid}...`);
+    try {
+      const res = await postJson("/api/wifi/connect", {
+        ssid,
+        password,
+        keep_hotspot: hsConcurrent,
+      });
+      if (res.ok) $("wifi-pass-input").value = "";
+      if (res.wifi) renderWifi(res.wifi);
+      setStatus(res.message || res.error || "UPDATED", res.ok ? "ok" : "alert");
+    } catch (_) {
+      setStatus("ERROR: WIFI CONNECT FAIL", "alert");
+    }
+  }
+
+  async function disconnectWifi() {
+    setStatus("DISCONNECTING WI-FI...");
+    try {
+      const res = await postJson("/api/wifi/disconnect", {});
+      if (res.wifi) renderWifi(res.wifi);
+      setStatus(res.message || res.error || "DISCONNECTED", res.ok ? "ok" : "alert");
+    } catch (_) {
+      setStatus("ERROR: WIFI DISCONNECT FAIL", "alert");
+    }
+  }
+
+  async function saveHotspotConfig(e) {
+    e.preventDefault();
+    setStatus("UPDATING HOTSPOT...");
+    const payload = {
+      ssid: ($("hs-ssid-input")?.value || "").trim() || "DotCore-OS",
+      password: ($("hs-pass-input")?.value || "").trim(),
+      concurrent: hsConcurrent,
+      nat: hsNat,
+      apply: true,
+    };
+    try {
+      const res = await postJson("/api/wifi/hotspot", payload);
+      if (res.ok && $("hs-pass-input")) $("hs-pass-input").value = "";
+      if (res.wifi) renderWifi(res.wifi);
+      setStatus(res.message || res.error || "HOTSPOT SAVED", res.ok ? "ok" : "alert");
+    } catch (_) {
+      setStatus("ERROR: HOTSPOT SAVE FAIL", "alert");
+    }
   }
 
   function renderOTA(ota) {
@@ -994,6 +1172,22 @@
 
     $("btn-reboot").addEventListener("click", () => openPowerModal("reboot"));
     $("btn-poweroff").addEventListener("click", () => openPowerModal("poweroff"));
+    $("wifi-scan-btn").addEventListener("click", scanWifi);
+    $("wifi-connect-form").addEventListener("submit", connectWifi);
+    $("wifi-disconnect-btn").addEventListener("click", disconnectWifi);
+    $("hotspot-config-form").addEventListener("submit", saveHotspotConfig);
+    $("hs-concurrent-btn").addEventListener("click", () => {
+      hsConcurrent = !hsConcurrent;
+      const btn = $("hs-concurrent-btn");
+      btn.classList.toggle("is-on", hsConcurrent);
+      btn.setAttribute("aria-pressed", String(hsConcurrent));
+    });
+    $("hs-nat-btn").addEventListener("click", () => {
+      hsNat = !hsNat;
+      const btn = $("hs-nat-btn");
+      btn.classList.toggle("is-on", hsNat);
+      btn.setAttribute("aria-pressed", String(hsNat));
+    });
     $("ota-config-form").addEventListener("submit", saveOtaConfig);
     $("ota-check-btn").addEventListener("click", checkOta);
     $("ota-update-btn").addEventListener("click", runOtaUpdate);
