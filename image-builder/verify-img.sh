@@ -139,6 +139,12 @@ for f in sys.argv[1:]:
     compile(src, f, "exec")
 PY
 
+echo "[VERIFY 7b] Verifying kiosk-view.py pins Gdk 3.0 before any GI import..."
+grep -q 'gi.require_version("Gdk", "3.0")' "${VERIFY_MNT}/opt/dotcore-current/launcher/kiosk-view.py" || {
+  echo "[FAIL] kiosk-view.py does not pin Gdk 3.0 (GTK4 clash => black HDMI screen)"
+  exit 1
+}
+
 echo "[VERIFY 8/8] Verifying OpenRC boot & default runlevel symlinks..."
 for rl in \
   etc/runlevels/sysinit/udev \

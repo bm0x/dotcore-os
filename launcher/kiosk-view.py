@@ -19,6 +19,9 @@ os.environ["WEBKIT_DISABLE_COMPOSITING_MODE"] = "1"
 
 import gi  # type: ignore
 
+# Pin EVERY namespace before any import: GTK4 is also installed (epiphany dependency),
+# so an unpinned Gdk/GLib import would load Gdk 4.0 and clash with Gtk 3.0 / WebKit2 4.1.
+gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import GLib, Gdk, Gtk, WebKit2  # type: ignore

@@ -292,6 +292,17 @@ done
 
 test -s /boot/vmlinuz-rpi && test -s /boot/initramfs-rpi
 
+# Build-time smoke test (runs under QEMU aarch64): the kiosk's exact GI imports must work.
+# Catches Gdk 3.0/4.0 clashes and missing typelibs BEFORE the image is ever flashed.
+python3 - <<'GIPY'
+import gi
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("WebKit2", "4.1")
+from gi.repository import GLib, Gdk, Gtk, WebKit2
+print("[OK] GI smoke test passed: Gtk", Gtk.get_major_version(), "WebKit2", WebKit2.get_major_version())
+GIPY
+
 # Hostname, credentials, keymap & non-blocking network config
 echo "${CFG_HOSTNAME}" > /etc/hostname
 printf 'root:%s\n' "${CFG_ROOT_PASS}" | chpasswd

@@ -139,7 +139,11 @@ export WEBKIT_DISABLE_COMPOSITING_MODE=1
 (
   while true; do
     python3 /opt/dotcore-current/launcher/kiosk-view.py http://127.0.0.1:8080 >>/tmp/dotcore-kiosk.log 2>&1 || true
-    sleep 1
+    # Backoff + cap log size so a crashing kiosk never floods /tmp (RAM)
+    sleep 3
+    if [ "$(wc -c < /tmp/dotcore-kiosk.log 2>/dev/null || echo 0)" -gt 262144 ]; then
+      tail -n 50 /tmp/dotcore-kiosk.log > /tmp/dotcore-kiosk.log.new && mv /tmp/dotcore-kiosk.log.new /tmp/dotcore-kiosk.log
+    fi
   done
 ) &
 EOF
