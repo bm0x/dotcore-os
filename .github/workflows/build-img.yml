@@ -177,7 +177,47 @@ jobs:
           assert w_hs["ok"] and w_hs["wifi"]["hotspot"]["ssid"] == "DotCore-Lab"
           w_disc = server.WIFI.disconnect()
           assert w_disc["ok"] and not w_disc["wifi"]["sta"]["connected"]
-          print("CI SUITE PASSED | Events verified:", events_q1)
+
+          # End-to-end LauncherHandler HTTP test (exercises end_headers, static files, JSON APIs & auth)
+          import io
+          class _FakeSock:
+              def __init__(self, req_bytes: bytes) -> None:
+                  self._r = io.BytesIO(req_bytes)
+                  self._w = io.BytesIO()
+              def makefile(self, mode: str, *a, **kw):
+                  return self._r if "r" in mode else self._w
+              def setsockopt(self, *a, **kw) -> None:
+                  pass
+              def sendall(self, data: bytes) -> None:
+                  self._w.write(data)
+              def close(self) -> None:
+                  pass
+          def _call_http(raw_req: bytes) -> bytes:
+              sock = _FakeSock(raw_req)
+              server.LauncherHandler(sock, ("127.0.0.1", 0), None)
+              return sock._w.getvalue()
+
+          r_root = _call_http(b"GET / HTTP/1.1\r\nHost: dotcore.os\r\nConnection: close\r\n\r\n")
+          assert r_root.startswith(b"HTTP/1.1 200 ") and b"Cache-Control: no-cache" in r_root and b"<!DOCTYPE html>" in r_root
+          r_js = _call_http(b"GET /app.js HTTP/1.1\r\nHost: dotcore.os\r\nConnection: close\r\n\r\n")
+          assert r_js.startswith(b"HTTP/1.1 200 ") and b"connectSSE" in r_js
+          r_health = _call_http(b"GET /api/health HTTP/1.1\r\nHost: dotcore.os\r\nConnection: close\r\n\r\n")
+          assert r_health.startswith(b"HTTP/1.1 200 ") and b'"ok": true' in r_health
+          r_state = _call_http(b"GET /api/state HTTP/1.1\r\nHost: dotcore.os\r\nConnection: close\r\n\r\n")
+          assert r_state.startswith(b"HTTP/1.1 200 ") and b'"wifi":' in r_state and b'"ui":' in r_state
+          ui_body = b'{"view":"system","source":"ci-http","seq":1}'
+          r_ui = _call_http(
+              b"POST /api/ui HTTP/1.1\r\nHost: dotcore.os\r\nContent-Type: application/json\r\n"
+              + f"Content-Length: {len(ui_body)}\r\nConnection: close\r\n\r\n".encode()
+              + ui_body
+          )
+          assert r_ui.startswith(b"HTTP/1.1 200 ") and b'"view": "system"' in r_ui
+          r_unauth = _call_http(
+              b"POST /api/wifi/connect HTTP/1.1\r\nHost: dotcore.os\r\nContent-Type: application/json\r\n"
+              b'Content-Length: 2\r\nConnection: close\r\n\r\n{}'
+          )
+          assert r_unauth.startswith(b"HTTP/1.1 401 ") and b'"auth_required": true' in r_unauth
+          print("CI SUITE PASSED | Events & Full HTTP Handler verified:", events_q1)
           PY
 
   # ============================================================================
