@@ -1,0 +1,8 @@
+{
+  "repo": "bm0x/dotcore-os",
+  "branch": "main",
+  "is_private": false,
+  "auto_reboot": true,
+  "keep_snapshots": 3,
+  "check_interval_min": 60
+}

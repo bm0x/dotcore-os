@@ -1,0 +1,1134 @@
+#!/usr/bin/env python3
+"""
+DotCore OS Industrial Bento Launcher Backend for Alpine Linux (Raspberry Pi 3B+).
+Zero third-party dependencies — uses Python 3 standard library only (< 15 MB RAM).
+
+Features:
+- Real Linux/Alpine telemetry (/proc, /sys, rc-service, docker, wpctl, playerctl)
+  with realistic Raspberry Pi 3B+ preview simulation on Windows/macOS.
+- Real-Time Multi-Display Mirror Sync over Server-Sent Events (/api/events):
+  Every navigation, theme change, app filter, service toggle, or command on your
+  phone/PC mirrors instantaneously on the Raspberry Pi HDMI display (and vice versa).
+- Offline TTS Engine (/api/tts/speak & /api/tts/status):
+  Uses Piper neural TTS (when installed) -> espeak-ng fallback on Alpine Linux,
+  plus command interpreter so spoken/typed commands can control the entire OS.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import math
+import os
+import platform
+import queue
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from http import HTTPStatus
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+BASE_DIR = Path(__file__).resolve().parent
+WEB_DIR = BASE_DIR / "web"
+CONFIG_PATH = BASE_DIR / "config.json"
+
+IS_LINUX = platform.system().lower() == "linux"
+IS_ALPINE = IS_LINUX and Path("/etc/alpine-release").exists()
+
+
+def load_config() -> dict[str, Any]:
+    with CONFIG_PATH.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+class EventBroker:
+    """Thread-safe Server-Sent Events (SSE) broadcaster for real-time display mirroring."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._clients: set[queue.Queue[str]] = set()
+
+    def subscribe(self) -> queue.Queue[str]:
+        q: queue.Queue[str] = queue.Queue(maxsize=32)
+        with self._lock:
+            self._clients.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[str]) -> None:
+        with self._lock:
+            self._clients.discard(q)
+
+    def client_count(self) -> int:
+        with self._lock:
+            return len(self._clients)
+
+    def publish(self, event: str, data: dict[str, Any]) -> None:
+        payload = f"event: {event}\ndata: {json.dumps(data)}\n\n"
+        with self._lock:
+            dead: list[queue.Queue[str]] = []
+            for q in self._clients:
+                try:
+                    q.put_nowait(payload)
+                except queue.Full:
+                    dead.append(q)
+            for q in dead:
+                self._clients.discard(q)
+
+
+class TTSEngine:
+    """Lightweight offline TTS dispatcher: Piper neural -> espeak-ng -> browser fallback."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.enabled = True
+        self.voice_model = os.environ.get(
+            "DOTCORE_PIPER_MODEL", "/usr/share/piper/es_ES-davefx-medium.onnx"
+        )
+        self.last_spoken = ""
+
+    def backend_name(self) -> str:
+        if IS_LINUX and shutil.which("piper") and Path(self.voice_model).exists():
+            return "PIPER NEURAL"
+        if IS_LINUX and shutil.which("espeak-ng"):
+            return "ESPEAK-NG"
+        return "BROWSER SPEECH"
+
+    def speak(self, text: str, force: bool = False) -> dict[str, Any]:
+        clean = " ".join(text.strip().split())
+        if not clean:
+            return {"ok": False, "error": "EMPTY TEXT"}
+
+        with self._lock:
+            self.last_spoken = clean
+            if not self.enabled and not force:
+                return {"ok": True, "spoken": False, "text": clean, "engine": self.backend_name()}
+
+            engine = self.backend_name()
+            if engine == "PIPER NEURAL":
+                threading.Thread(
+                    target=self._run_piper, args=(clean,), daemon=True
+                ).start()
+            elif engine == "ESPEAK-NG":
+                threading.Thread(
+                    target=self._run_espeak, args=(clean,), daemon=True
+                ).start()
+
+            return {"ok": True, "spoken": True, "text": clean, "engine": engine}
+
+    def _run_piper(self, text: str) -> None:
+        player = shutil.which("pw-play") or shutil.which("aplay")
+        if not player:
+            return
+        try:
+            p1 = subprocess.Popen(
+                ["piper", "--model", self.voice_model, "--output_raw"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            play_cmd = (
+                [player, "--rate", "22050", "--format", "s16", "--channels", "1", "-"]
+                if player.endswith("pw-play")
+                else [player, "-r", "22050", "-f", "S16_LE", "-t", "raw", "-"]
+            )
+            p2 = subprocess.Popen(
+                play_cmd,
+                stdin=p1.stdout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if p1.stdin:
+                p1.stdin.write(text.encode("utf-8"))
+                p1.stdin.close()
+            if p1.stdout:
+                p1.stdout.close()
+            p2.wait(timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def _run_espeak(self, text: str) -> None:
+        try:
+            subprocess.run(
+                ["espeak-ng", "-v", "es", "-s", "160", text],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+BROKER = EventBroker()
+TTS = TTSEngine()
+
+
+class OTAManager:
+    """Atomic GitHub OTA Updater (public/private repos) + Instant Snapshot Rollback."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._ota_bin = shutil.which("dotcore-ota") or "/usr/local/bin/dotcore-ota"
+        self._cfg_file = (
+            Path("/etc/dotcore-ota.json")
+            if IS_ALPINE
+            else (BASE_DIR.parent / "ota" / "ota-config.json")
+        )
+        self._secret_file = Path("/etc/dotcore-ota.env")
+        self._sim_state: dict[str, Any] = {
+            "ok": True,
+            "current": "v1.0.0-init",
+            "previous": "",
+            "repo": "",
+            "branch": "main",
+            "auto_reboot": True,
+            "has_token": False,
+            "remote": "",
+            "remote_message": "",
+            "update_available": False,
+            "checked_at": "",
+            "snapshots": [{"id": "v1.0.0-init", "active": True}],
+        }
+        self._load_local_cfg()
+
+    def _load_local_cfg(self) -> None:
+        if self._cfg_file.exists():
+            try:
+                cfg = json.loads(self._cfg_file.read_text(encoding="utf-8"))
+                self._sim_state["repo"] = cfg.get("repo", "")
+                self._sim_state["branch"] = cfg.get("branch", "main")
+                self._sim_state["auto_reboot"] = bool(cfg.get("auto_reboot", True))
+            except (OSError, ValueError):
+                pass
+
+    def _run_cli(self, *args: str) -> dict[str, Any]:
+        try:
+            proc = subprocess.run(
+                [self._ota_bin, *args],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            out = proc.stdout.strip()
+            if out:
+                return json.loads(out.splitlines()[-1])
+            return {"ok": False, "error": proc.stderr.strip() or "OTA CLI FAILED"}
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def status(self) -> dict[str, Any]:
+        if IS_ALPINE and Path(self._ota_bin).exists():
+            return self._run_cli("status")
+        with self._lock:
+            return dict(self._sim_state)
+
+    def save_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        repo = str(body.get("repo", "")).strip().removesuffix(".git")
+        if repo.startswith("https://github.com/"):
+            repo = repo.removeprefix("https://github.com/").strip("/")
+        branch = str(body.get("branch", "main")).strip() or "main"
+        auto_reboot = bool(body.get("auto_reboot", True))
+        token = str(body.get("token", "")).strip()
+
+        cfg_payload = {
+            "repo": repo,
+            "branch": branch,
+            "is_private": bool(token) or bool(self._sim_state.get("has_token")),
+            "auto_reboot": auto_reboot,
+            "keep_snapshots": 3,
+            "check_interval_min": 60,
+        }
+        try:
+            self._cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            self._cfg_file.write_text(json.dumps(cfg_payload, indent=2), encoding="utf-8")
+            if token and IS_ALPINE:
+                self._secret_file.write_text(f'GITHUB_TOKEN="{token}"\n', encoding="utf-8")
+                os.chmod(self._secret_file, 0o600)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        with self._lock:
+            self._sim_state["repo"] = repo
+            self._sim_state["branch"] = branch
+            self._sim_state["auto_reboot"] = auto_reboot
+            if token:
+                self._sim_state["has_token"] = True
+
+        BROKER.publish("state_dirty", {"reason": "ota_config", "status": "OTA CONFIG SAVED"})
+        return {"ok": True, "message": "OTA CONFIG SAVED", "ota": self.status()}
+
+    def check(self) -> dict[str, Any]:
+        if IS_ALPINE and Path(self._ota_bin).exists():
+            res = self._run_cli("check")
+            BROKER.publish("state_dirty", {"reason": "ota_check", "status": "OTA CHECKED"})
+            return res
+
+        with self._lock:
+            if not self._sim_state["repo"]:
+                return {"ok": False, "error": "SET GITHUB REPO FIRST"}
+            sim_sha = "a9f4c21e8b03"
+            avail = sim_sha != self._sim_state["current"]
+            self._sim_state["remote"] = sim_sha
+            self._sim_state["remote_message"] = "feat: ota fast-reboot + ui polish"
+            self._sim_state["update_available"] = avail
+            self._sim_state["checked_at"] = time.strftime("%H:%M:%S")
+            res = dict(self._sim_state)
+
+        tts_msg = "Actualización disponible en GitHub" if res["update_available"] else "Sistema actualizado"
+        tts_res = TTS.speak(tts_msg)
+        BROKER.publish("state_dirty", {"reason": "ota_check", "status": "OTA CHECKED", "tts": tts_res})
+        return {**res, "tts": tts_res}
+
+    def update(self) -> dict[str, Any]:
+        if IS_ALPINE and Path(self._ota_bin).exists():
+            tts_res = TTS.speak("Descargando actualización y preparando reinicio rápido")
+            BROKER.publish("tts_speak", tts_res)
+            res = self._run_cli("update")
+            BROKER.publish("state_dirty", {"reason": "ota_update", "status": "UPDATING + REBOOT"})
+            return {**res, "tts": tts_res}
+
+        with self._lock:
+            if not self._sim_state["repo"]:
+                return {"ok": False, "error": "SET GITHUB REPO FIRST"}
+            target = self._sim_state["remote"] or "a9f4c21e8b03"
+            prev = self._sim_state["current"]
+            if target != prev:
+                self._sim_state["previous"] = prev
+                self._sim_state["current"] = target
+                existing = [s["id"] for s in self._sim_state["snapshots"]]
+                if target not in existing:
+                    self._sim_state["snapshots"].insert(0, {"id": target, "active": True})
+                for s in self._sim_state["snapshots"]:
+                    s["active"] = s["id"] == target
+                self._sim_state["snapshots"] = self._sim_state["snapshots"][:3]
+            self._sim_state["update_available"] = False
+
+        tts_res = TTS.speak("Actualización aplicada. Reinicio rápido completado.")
+        BROKER.publish(
+            "state_dirty", {"reason": "ota_update", "status": f"UPDATED TO {target}", "tts": tts_res}
+        )
+        return {"ok": True, "updated_to": target, "previous": prev, "tts": tts_res}
+
+    def rollback(self, target_id: str | None = None) -> dict[str, Any]:
+        if IS_ALPINE and Path(self._ota_bin).exists():
+            tts_res = TTS.speak("Recuperando versión anterior del sistema")
+            BROKER.publish("tts_speak", tts_res)
+            args = ("rollback", target_id) if target_id else ("rollback",)
+            res = self._run_cli(*args)
+            BROKER.publish("state_dirty", {"reason": "ota_rollback", "status": "ROLLBACK COMPLETE"})
+            return {**res, "tts": tts_res}
+
+        with self._lock:
+            cur = self._sim_state["current"]
+            target = target_id or self._sim_state["previous"]
+            if not target or target == cur:
+                other = next((s["id"] for s in self._sim_state["snapshots"] if s["id"] != cur), "")
+                target = other
+            if not target:
+                return {"ok": False, "error": "NO PREVIOUS SNAPSHOT AVAILABLE"}
+            self._sim_state["previous"] = cur
+            self._sim_state["current"] = target
+            for s in self._sim_state["snapshots"]:
+                s["active"] = s["id"] == target
+            self._sim_state["update_available"] = (
+                bool(self._sim_state["remote"]) and self._sim_state["remote"] != target
+            )
+
+        tts_res = TTS.speak(f"Sistema recuperado a la versión {target}")
+        BROKER.publish(
+            "state_dirty", {"reason": "ota_rollback", "status": f"RECOVERED // {target}", "tts": tts_res}
+        )
+        return {"ok": True, "rolled_back_to": target, "previous": cur, "tts": tts_res}
+
+
+OTA = OTAManager()
+
+
+class TelemetryCollector:
+    """Reads real Linux/RPi3B+ metrics + maintains synchronized UI state across displays."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._prev_cpu: tuple[int, int] | None = None
+        # Real Linux boots with clean zeroed history (no mock points); Windows preview seeds curve
+        initial_history = (
+            [0] * 24
+            if IS_LINUX
+            else [18, 22, 19, 25, 21, 17, 24, 28, 23, 20, 19, 22, 26, 21, 18, 20, 23, 19, 21, 20]
+        )
+        self._cpu_history: collections.deque[int] = collections.deque(initial_history, maxlen=24)
+        self._start_time = time.time()
+        self._sim_services: dict[str, bool] = {
+            "docker": True,
+            "sshd": True,
+            "samba": False,
+            "shairport-sync": True,
+            "pihole-FTL": True,
+            "homeassistant": False,
+        }
+        self._sim_volume = 64
+        self._sim_muted = False
+        self._sim_media = {
+            "state": "PLAYING",
+            "source": "AIRPLAY // SHAIRPORT",
+            "title": "MIDNIGHT TELEMETRY",
+            "artist": "SYNTHETIC ARCHIVE",
+            "position_pct": 42,
+        }
+        self._last_action = {"status": "READY", "timestamp": time.strftime("%H:%M:%S")}
+
+        # Shared canonical UI mirror state (synced in real time to HDMI + all web clients)
+        self._ui_state: dict[str, Any] = {
+            "view": "overview",
+            "theme": "dark",
+            "motion": "fluid",
+            "app_category": "ALL",
+            "mirror_sync": True,
+            "tts_enabled": True,
+            "active_focus": None,
+            "revision": 1,
+        }
+
+    def get_ui_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                **self._ui_state,
+                "synced_displays": max(BROKER.client_count(), 1),
+                "tts_engine": TTS.backend_name(),
+                "last_spoken": TTS.last_spoken,
+            }
+
+    def update_ui_state(self, patch: dict[str, Any], source: str = "web") -> dict[str, Any]:
+        allowed = {"view", "theme", "motion", "app_category", "mirror_sync", "tts_enabled", "active_focus"}
+        with self._lock:
+            changed = False
+            for k, v in patch.items():
+                if k in allowed and self._ui_state.get(k) != v:
+                    self._ui_state[k] = v
+                    changed = True
+            if "tts_enabled" in patch:
+                TTS.enabled = bool(patch["tts_enabled"])
+            if changed:
+                self._ui_state["revision"] += 1
+            snapshot_ui = {
+                **self._ui_state,
+                "source": source,
+                "synced_displays": max(BROKER.client_count(), 1),
+                "tts_engine": TTS.backend_name(),
+            }
+        BROKER.publish("ui_sync", snapshot_ui)
+        return snapshot_ui
+
+    def _broadcast_state_change(self, event: str, payload: dict[str, Any]) -> None:
+        BROKER.publish(event, payload)
+
+    def _read_cpu_percent_linux(self) -> float:
+        try:
+            with open("/proc/stat", "r", encoding="utf-8") as fh:
+                parts = fh.readline().split()
+            values = [int(x) for x in parts[1:]]
+            idle = values[3] + (values[4] if len(values) > 4 else 0)
+            total = sum(values)
+            if self._prev_cpu is None:
+                self._prev_cpu = (idle, total)
+                return 12.0
+            prev_idle, prev_total = self._prev_cpu
+            self._prev_cpu = (idle, total)
+            delta_total = max(total - prev_total, 1)
+            delta_idle = max(idle - prev_idle, 0)
+            return round((1.0 - (delta_idle / delta_total)) * 100.0, 1)
+        except OSError:
+            return 0.0
+
+    def _read_temp_linux(self) -> float:
+        thermal = Path("/sys/class/thermal/thermal_zone0/temp")
+        if thermal.exists():
+            try:
+                return round(int(thermal.read_text(encoding="utf-8").strip()) / 1000.0, 1)
+            except (OSError, ValueError):
+                pass
+        return 0.0
+
+    def _read_memory_linux(self) -> dict[str, Any]:
+        info: dict[str, int] = {}
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    key, rest = line.split(":", 1)
+                    info[key.strip()] = int(rest.strip().split()[0])
+        except OSError:
+            return {"used_mb": 0, "total_mb": 924, "percent": 0, "zram_mb": 0}
+
+        total_kb = info.get("MemTotal", 946176)
+        avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
+        used_kb = max(total_kb - avail_kb, 0)
+        swap_total = info.get("SwapTotal", 0)
+        swap_free = info.get("SwapFree", 0)
+        zram_used_mb = round(max(swap_total - swap_free, 0) / 1024)
+        total_mb = round(total_kb / 1024)
+        used_mb = round(used_kb / 1024)
+        pct = round((used_kb / max(total_kb, 1)) * 100)
+        return {
+            "used_mb": used_mb,
+            "total_mb": total_mb,
+            "percent": pct,
+            "zram_mb": zram_used_mb,
+        }
+
+    def _read_storage(self) -> dict[str, Any]:
+        target = "/" if IS_LINUX else str(BASE_DIR)
+        try:
+            usage = shutil.disk_usage(target)
+            used_gb = round(usage.used / (1024**3), 1)
+            total_gb = round(usage.total / (1024**3), 1)
+            pct = round((usage.used / max(usage.total, 1)) * 100)
+            return {"used_gb": used_gb, "total_gb": total_gb, "percent": pct}
+        except OSError:
+            return {"used_gb": 4.2, "total_gb": 32.0, "percent": 13}
+
+    def _read_uptime_linux(self) -> int:
+        try:
+            return int(float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0]))
+        except (OSError, ValueError):
+            return int(time.time() - self._start_time)
+
+    def _read_ip(self) -> str:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("8.8.8.8", 80))
+                return s.getsockname()[0]
+        except OSError:
+            return "127.0.0.1"
+
+    def _read_wifi_ssid_linux(self) -> str:
+        if shutil.which("iwgetid"):
+            try:
+                out = subprocess.check_output(["iwgetid", "-r"], text=True, timeout=1.5).strip()
+                if out:
+                    return out.upper()
+            except (subprocess.SubprocessError, OSError):
+                pass
+        return "ETH0 // LAN"
+
+    def _read_volume(self) -> tuple[int, bool]:
+        if IS_LINUX and shutil.which("wpctl"):
+            try:
+                out = subprocess.check_output(
+                    ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], text=True, timeout=1.5
+                )
+                parts = out.strip().split()
+                vol = int(round(float(parts[1]) * 100))
+                muted = "[MUTED]" in out
+                return vol, muted
+            except (subprocess.SubprocessError, ValueError, IndexError, OSError):
+                pass
+        return self._sim_volume, self._sim_muted
+
+    def set_volume(self, volume: int | None = None, muted: bool | None = None) -> dict[str, Any]:
+        with self._lock:
+            if volume is not None:
+                self._sim_volume = max(0, min(100, int(volume)))
+                if IS_LINUX and shutil.which("wpctl"):
+                    subprocess.run(
+                        ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{self._sim_volume}%"],
+                        check=False,
+                    )
+            if muted is not None:
+                self._sim_muted = bool(muted)
+                if IS_LINUX and shutil.which("wpctl"):
+                    subprocess.run(
+                        ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if self._sim_muted else "0"],
+                        check=False,
+                    )
+            vol, is_muted = self._read_volume()
+            status = "MUTED" if is_muted else f"VOL {vol}%"
+            self._last_action = {"status": status, "timestamp": time.strftime("%H:%M:%S")}
+        self._broadcast_state_change("state_dirty", {"reason": "audio", "status": status})
+        return {"volume": vol, "muted": is_muted}
+
+    def _read_media_linux(self) -> dict[str, Any]:
+        """Reads live media metadata via playerctl (mpv / AirPlay / MPRIS) with zero mock text."""
+        if shutil.which("playerctl"):
+            try:
+                state = (
+                    subprocess.check_output(
+                        ["playerctl", "status"], stderr=subprocess.DEVNULL, text=True, timeout=1.0
+                    )
+                    .strip()
+                    .upper()
+                )
+                meta = subprocess.check_output(
+                    ["playerctl", "metadata", "--format", "{{playerName}}||{{title}}||{{artist}}"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.0,
+                ).strip()
+                parts = meta.split("||")
+                player = (parts[0] if len(parts) > 0 and parts[0] else "PIPEWIRE").upper()
+                title = (parts[1] if len(parts) > 1 and parts[1] else "ACTIVE STREAM").upper()
+                artist = (parts[2] if len(parts) > 2 and parts[2] else "LOCAL AUDIO").upper()
+                return {
+                    "state": state or "STOPPED",
+                    "source": f"{player} // PIPEWIRE",
+                    "title": title,
+                    "artist": artist,
+                    "position_pct": 0,
+                }
+            except (subprocess.SubprocessError, OSError):
+                pass
+        return {
+            "state": "IDLE",
+            "source": "AUDIO // PIPEWIRE",
+            "title": "NO ACTIVE STREAM",
+            "artist": "AIRPLAY / MPV READY",
+            "position_pct": 0,
+        }
+
+    def media_action(self, action: str) -> dict[str, Any]:
+        with self._lock:
+            if IS_LINUX and shutil.which("playerctl"):
+                cmd_map = {
+                    "toggle": "play-pause",
+                    "next": "next",
+                    "prev": "previous",
+                    "stop": "stop",
+                }
+                if action in cmd_map:
+                    subprocess.run(["playerctl", cmd_map[action]], check=False)
+            else:
+                tracks = [
+                    ("MIDNIGHT TELEMETRY", "SYNTHETIC ARCHIVE"),
+                    ("DOT MATRIX PULSE", "MONO SIGNAL"),
+                    ("ALPINE COLD BOOT", "KERNEL 6.6 LTS"),
+                ]
+                if action == "toggle":
+                    self._sim_media["state"] = (
+                        "PAUSED" if self._sim_media["state"] == "PLAYING" else "PLAYING"
+                    )
+                elif action in ("next", "prev"):
+                    idx = next(
+                        (i for i, t in enumerate(tracks) if t[0] == self._sim_media["title"]), 0
+                    )
+                    step = 1 if action == "next" else -1
+                    nxt = tracks[(idx + step) % len(tracks)]
+                    self._sim_media["title"], self._sim_media["artist"] = nxt
+                    self._sim_media["position_pct"] = 0
+                    self._sim_media["state"] = "PLAYING"
+            status = f"MEDIA // {action.upper()}"
+            self._last_action = {"status": status, "timestamp": time.strftime("%H:%M:%S")}
+            media_copy = dict(self._sim_media)
+        self._broadcast_state_change("state_dirty", {"reason": "media", "status": status})
+        return media_copy
+
+    def _service_running_linux(self, svc: dict[str, Any]) -> bool:
+        unit = svc["unit"]
+        svc_type = svc.get("type", "openrc")
+        if svc_type == "openrc" and shutil.which("rc-service"):
+            res = subprocess.run(
+                ["rc-service", unit, "status"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            return res.returncode == 0
+        if svc_type == "docker_container" and shutil.which("docker"):
+            try:
+                out = subprocess.check_output(
+                    ["docker", "inspect", "-f", "{{.State.Running}}", unit],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2,
+                ).strip()
+                return out == "true"
+            except (subprocess.SubprocessError, OSError):
+                return False
+        return False
+
+    def get_services(self, config: dict[str, Any]) -> list[dict[str, Any]]:
+        result = []
+        for svc in config.get("services", []):
+            if IS_ALPINE:
+                active = self._service_running_linux(svc)
+            else:
+                active = self._sim_services.get(svc["id"], False)
+            result.append({**svc, "active": active})
+        return result
+
+    def toggle_service(
+        self, config: dict[str, Any], svc_id: str, target_state: bool | None = None
+    ) -> dict[str, Any]:
+        svc = next((s for s in config.get("services", []) if s["id"] == svc_id), None)
+        if not svc:
+            return {"ok": False, "error": f"UNKNOWN SERVICE: {svc_id}"}
+
+        with self._lock:
+            if IS_ALPINE:
+                currently_active = self._service_running_linux(svc)
+                desired = (not currently_active) if target_state is None else target_state
+                action = "start" if desired else "stop"
+                unit = svc["unit"]
+                if svc.get("type") == "openrc" and shutil.which("rc-service"):
+                    res = subprocess.run(["rc-service", unit, action], check=False)
+                    ok = res.returncode == 0
+                elif svc.get("type") == "docker_container" and shutil.which("docker"):
+                    res = subprocess.run(["docker", action, unit], check=False)
+                    ok = res.returncode == 0
+                else:
+                    ok = False
+                new_state = self._service_running_linux(svc)
+            else:
+                cur = self._sim_services.get(svc_id, False)
+                new_state = (not cur) if target_state is None else target_state
+                self._sim_services[svc_id] = new_state
+                ok = True
+
+            state_txt = "STARTED" if new_state else "STOPPED"
+            status = f"{svc['label']} {state_txt}"
+            self._last_action = {"status": status, "timestamp": time.strftime("%H:%M:%S")}
+
+        spoken_text = f"{svc['label']} {'activado' if new_state else 'detenido'}"
+        tts_res = TTS.speak(spoken_text)
+        self._broadcast_state_change(
+            "state_dirty", {"reason": "service", "status": status, "tts": tts_res}
+        )
+        return {"ok": ok, "id": svc_id, "active": new_state, "message": state_txt, "tts": tts_res}
+
+    def launch_app(self, config: dict[str, Any], app_id: str) -> dict[str, Any]:
+        app = next((a for a in config.get("apps", []) if a["id"] == app_id), None)
+        if not app:
+            return {"ok": False, "error": f"UNKNOWN APP: {app_id}"}
+
+        # Trigger synchronized GPU-composited launch transition across HDMI + web displays
+        BROKER.publish(
+            "launch_transition",
+            {"id": app_id, "name": app["name"], "subtitle": app.get("subtitle", "WAYLAND SURFACE")},
+        )
+
+        cmd = app.get("command", [])
+        if IS_LINUX and cmd and shutil.which(cmd[0]):
+            try:
+                subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                msg = f"LAUNCHED {app['name']}"
+                ok = True
+            except OSError as exc:
+                msg = f"ERROR: {exc}"
+                ok = False
+        else:
+            msg = f"PREVIEW LAUNCH // {app['name']}"
+            ok = True
+
+        with self._lock:
+            self._last_action = {"status": msg, "timestamp": time.strftime("%H:%M:%S")}
+
+        tts_res = TTS.speak(f"Abriendo {app['name']}")
+        self._broadcast_state_change(
+            "state_dirty", {"reason": "app", "status": msg, "tts": tts_res}
+        )
+        return {"ok": ok, "id": app_id, "message": msg, "url": app.get("url"), "tts": tts_res}
+
+    def run_script(self, config: dict[str, Any], script_id: str) -> dict[str, Any]:
+        script = next((s for s in config.get("custom_scripts", []) if s["id"] == script_id), None)
+        if not script:
+            return {"ok": False, "error": f"UNKNOWN SCRIPT: {script_id}"}
+
+        cmd = script.get("command", [])
+        if IS_ALPINE and cmd and shutil.which(cmd[0]):
+            try:
+                subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                msg = f"EXEC {script['name']}"
+                ok = True
+            except OSError as exc:
+                msg = f"ERROR: {exc}"
+                ok = False
+        else:
+            msg = f"SIMULATED // {script['name']}"
+            ok = True
+
+        with self._lock:
+            self._last_action = {"status": msg, "timestamp": time.strftime("%H:%M:%S")}
+
+        tts_res = TTS.speak(f"Ejecutando {script['name']}")
+        self._broadcast_state_change(
+            "state_dirty", {"reason": "script", "status": msg, "tts": tts_res}
+        )
+        return {"ok": ok, "id": script_id, "message": msg, "tts": tts_res}
+
+    def power_action(self, action: str) -> dict[str, Any]:
+        if action not in ("reboot", "poweroff"):
+            return {"ok": False, "error": "INVALID POWER ACTION"}
+        if IS_ALPINE:
+            subprocess.Popen([action], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            msg = f"SYSTEM {action.upper()}"
+        else:
+            msg = f"PREVIEW // {action.upper()} REQUESTED"
+        with self._lock:
+            self._last_action = {"status": msg, "timestamp": time.strftime("%H:%M:%S")}
+        tts_res = TTS.speak("Reiniciando sistema" if action == "reboot" else "Apagando sistema")
+        self._broadcast_state_change(
+            "state_dirty", {"reason": "power", "status": msg, "tts": tts_res}
+        )
+        return {"ok": True, "message": msg, "tts": tts_res}
+
+    def execute_voice_command(self, config: dict[str, Any], raw_text: str) -> dict[str, Any]:
+        """Natural Spanish/English command router with TTS feedback & live screen mirror."""
+        cmd = raw_text.strip().lower()
+        if not cmd:
+            return {"ok": False, "message": "EMPTY COMMAND"}
+
+        # 1. System status readout
+        if any(k in cmd for k in ("estado", "status", "resumen", "temperatura", "cpu", "ram")):
+            snap = self.snapshot(config)
+            active_svcs = sum(1 for s in snap["services"] if s["active"])
+            report = (
+                f"Sistema en línea. CPU al {int(round(snap['cpu']['percent']))} por ciento, "
+                f"temperatura {snap['cpu']['temp_c']} grados, memoria al {snap['memory']['percent']} por ciento, "
+                f"y {active_svcs} servicios activos."
+            )
+            tts_res = TTS.speak(report, force=True)
+            self._broadcast_state_change("tts_speak", tts_res)
+            return {"ok": True, "message": "STATUS ANNOUNCED", "tts": tts_res}
+
+        # 1.5 OTA Updates & Instant Recovery voice commands (must run before generic view matching)
+        if any(k in cmd for k in ("buscar actualizaci", "check update", "hay actualizaci")):
+            return OTA.check()
+        if any(k in cmd for k in ("actualizar sistema", "instalar actualizaci", "update system", "ota update")):
+            return OTA.update()
+        if any(k in cmd for k in ("recuperar", "rollback", "version anterior", "versión anterior")):
+            return OTA.rollback()
+
+        # 2. Theme switching (mirrors immediately on HDMI + web!)
+        if any(k in cmd for k in ("modo claro", "light mode", "claro", "blanco")):
+            self.update_ui_state({"theme": "light"}, source="command")
+            tts_res = TTS.speak("Modo claro activado")
+            self._broadcast_state_change("tts_speak", tts_res)
+            return {"ok": True, "message": "THEME // LIGHT", "tts": tts_res}
+        if any(k in cmd for k in ("modo oscuro", "dark mode", "oscuro", "negro")):
+            self.update_ui_state({"theme": "dark"}, source="command")
+            tts_res = TTS.speak("Modo oscuro activado")
+            self._broadcast_state_change("tts_speak", tts_res)
+            return {"ok": True, "message": "THEME // DARK", "tts": tts_res}
+
+        # 3. View navigation (mirrors immediately on HDMI + web!)
+        view_map = {
+            "overview": ("inicio", "overview", "principal", "bento", "home"),
+            "apps": ("apps", "aplicaciones", "programas"),
+            "services": ("servicios", "services", "servidor", "daemons"),
+            "system": ("sistema", "system", "ajustes", "configuracion", "configuración"),
+        }
+        for view_name, keywords in view_map.items():
+            if any(k in cmd for k in keywords) and not any(
+                verb in cmd for verb in ("abrir ", "lanza", "open ", "activar", "desactivar")
+            ):
+                self.update_ui_state({"view": view_name}, source="command")
+                tts_res = TTS.speak(f"Vista {view_name}")
+                self._broadcast_state_change("tts_speak", tts_res)
+                return {"ok": True, "message": f"VIEW // {view_name.upper()}", "tts": tts_res}
+
+        # 4. Launch apps by name/id
+        for app in config.get("apps", []):
+            if app["id"].lower() in cmd or app["name"].lower() in cmd:
+                return self.launch_app(config, app["id"])
+
+        # 5. Toggle services by name/id
+        for svc in config.get("services", []):
+            if svc["id"].lower() in cmd or svc["label"].lower() in cmd or svc["unit"].lower() in cmd:
+                if any(k in cmd for k in ("apagar", "detener", "desactivar", "stop", "off")):
+                    return self.toggle_service(config, svc["id"], target_state=False)
+                if any(k in cmd for k in ("encender", "iniciar", "activar", "start", "on")):
+                    return self.toggle_service(config, svc["id"], target_state=True)
+                return self.toggle_service(config, svc["id"])
+
+        # 6. Audio / Media
+        if any(k in cmd for k in ("silencio", "mute", "mutear")):
+            self.set_volume(muted=True)
+            return {"ok": True, "message": "AUDIO MUTED"}
+        if any(k in cmd for k in ("subir volumen", "volumen arriba")):
+            vol, _ = self._read_volume()
+            self.set_volume(volume=min(100, vol + 15), muted=False)
+            tts_res = TTS.speak(f"Volumen al {min(100, vol + 15)} por ciento")
+            self._broadcast_state_change("tts_speak", tts_res)
+            return {"ok": True, "message": "VOLUME UP", "tts": tts_res}
+        if any(k in cmd for k in ("bajar volumen", "volumen abajo")):
+            vol, _ = self._read_volume()
+            self.set_volume(volume=max(0, vol - 15), muted=False)
+            tts_res = TTS.speak(f"Volumen al {max(0, vol - 15)} por ciento")
+            self._broadcast_state_change("tts_speak", tts_res)
+            return {"ok": True, "message": "VOLUME DOWN", "tts": tts_res}
+        if any(k in cmd for k in ("pausa", "play", "reproducir")):
+            self.media_action("toggle")
+            return {"ok": True, "message": "MEDIA TOGGLED"}
+
+        # 7. Fallback: speak text directly via TTS
+        tts_res = TTS.speak(raw_text, force=True)
+        self._broadcast_state_change("tts_speak", tts_res)
+        return {"ok": True, "message": "TTS SPOKEN", "tts": tts_res}
+
+    def snapshot(self, config: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            t = time.time()
+            if IS_LINUX:
+                cpu = self._read_cpu_percent_linux()
+                temp_c = self._read_temp_linux() or 46.2
+                mem = self._read_memory_linux()
+                uptime_s = self._read_uptime_linux()
+                wifi = self._read_wifi_ssid_linux()
+                mode = "ALPINE LIVE" if IS_ALPINE else "LINUX HOST"
+            else:
+                wave = math.sin(t / 4.0) * 6.5 + math.cos(t / 9.0) * 3.5
+                active_svcs = sum(1 for v in self._sim_services.values() if v)
+                cpu = round(max(4.0, min(96.0, 16.0 + active_svcs * 2.4 + wave)), 1)
+                temp_c = round(43.5 + (cpu * 0.19), 1)
+                used_mb = int(148 + active_svcs * 34 + wave * 3)
+                mem = {
+                    "used_mb": used_mb,
+                    "total_mb": 924,
+                    "percent": round((used_mb / 924) * 100),
+                    "zram_mb": 42 if active_svcs >= 4 else 16,
+                }
+                uptime_s = int(t - self._start_time) + 14820
+                wifi = "WIFI 5GHZ // -52DBM"
+                mode = "PREVIEW MODE"
+
+            self._cpu_history.append(int(round(cpu)))
+            if IS_LINUX:
+                media_state = self._read_media_linux()
+            else:
+                if self._sim_media["state"] == "PLAYING":
+                    self._sim_media["position_pct"] = (self._sim_media["position_pct"] + 1) % 100
+                media_state = dict(self._sim_media)
+
+            vol, muted = self._read_volume()
+            storage = self._read_storage()
+            hours, rem = divmod(uptime_s, 3600)
+            mins, _ = divmod(rem, 60)
+
+            return {
+                "runtime_mode": mode,
+                "device": config.get("device", {}),
+                "ui": {
+                    **self._ui_state,
+                    "synced_displays": max(BROKER.client_count(), 1),
+                    "tts_engine": TTS.backend_name(),
+                    "last_spoken": TTS.last_spoken,
+                },
+                "time": {
+                    "hhmm": time.strftime("%H:%M"),
+                    "seconds": time.strftime("%S"),
+                    "date": time.strftime("%a %d %b %Y").upper(),
+                },
+                "cpu": {
+                    "percent": cpu,
+                    "temp_c": temp_c,
+                    "cores": 4,
+                    "freq_ghz": 1.4,
+                    "history": list(self._cpu_history),
+                },
+                "memory": mem,
+                "storage": storage,
+                "network": {
+                    "ip": self._read_ip(),
+                    "link": wifi,
+                    "connected": True,
+                },
+                "audio": {"volume": vol, "muted": muted},
+                "media": media_state,
+                "uptime": f"{hours:02d}H {mins:02d}M",
+                "services": self.get_services(config),
+                "apps": config.get("apps", []),
+                "custom_scripts": config.get("custom_scripts", []),
+                "ota": OTA.status(),
+                "last_action": dict(self._last_action),
+            }
+
+
+COLLECTOR = TelemetryCollector()
+
+
+class LauncherHandler(SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, directory=str(WEB_DIR), **kwargs)
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        pass
+
+    def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return {}
+
+    def _serve_sse(self) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        q = BROKER.subscribe()
+        # Immediately push current canonical UI state & display count
+        BROKER.publish("ui_sync", COLLECTOR.get_ui_state())
+        try:
+            while True:
+                try:
+                    msg = q.get(timeout=15)
+                    self.wfile.write(msg.encode("utf-8"))
+                    self.wfile.flush()
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            BROKER.unsubscribe(q)
+            BROKER.publish("ui_sync", COLLECTOR.get_ui_state())
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/state":
+            self._send_json(COLLECTOR.snapshot(load_config()))
+            return
+        if parsed.path == "/api/events":
+            self._serve_sse()
+            return
+        if parsed.path == "/api/ota/status":
+            self._send_json(OTA.status())
+            return
+        if parsed.path == "/api/health":
+            self._send_json(
+                {
+                    "ok": True,
+                    "alpine": IS_ALPINE,
+                    "synced_displays": BROKER.client_count(),
+                    "tts_engine": TTS.backend_name(),
+                }
+            )
+            return
+        super().do_GET()
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        body = self._read_json_body()
+        config = load_config()
+
+        if parsed.path == "/api/ui":
+            ui = COLLECTOR.update_ui_state(body, source=str(body.get("source", "web")))
+            self._send_json({"ok": True, "ui": ui})
+            return
+
+        if parsed.path == "/api/tts/speak":
+            res = TTS.speak(str(body.get("text", "")), force=bool(body.get("force", True)))
+            if res.get("ok"):
+                BROKER.publish("tts_speak", res)
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/command":
+            res = COLLECTOR.execute_voice_command(config, str(body.get("text", "")))
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/services/toggle":
+            res = COLLECTOR.toggle_service(config, str(body.get("id", "")))
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/apps/launch":
+            res = COLLECTOR.launch_app(config, str(body.get("id", "")))
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/scripts/run":
+            res = COLLECTOR.run_script(config, str(body.get("id", "")))
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/audio":
+            res = COLLECTOR.set_volume(volume=body.get("volume"), muted=body.get("muted"))
+            self._send_json(res)
+            return
+
+        if parsed.path == "/api/media":
+            res = COLLECTOR.media_action(str(body.get("action", "toggle")))
+            self._send_json(res)
+            return
+
+        if parsed.path == "/api/power":
+            res = COLLECTOR.power_action(str(body.get("action", "")))
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/ota/config":
+            res = OTA.save_config(body)
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/ota/check":
+            res = OTA.check()
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/ota/update":
+            res = OTA.update()
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/ota/rollback":
+            res = OTA.rollback(body.get("id"))
+            self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        self._send_json({"ok": False, "error": "NOT FOUND"}, HTTPStatus.NOT_FOUND)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="DotCore OS Alpine Bento Launcher Server")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080)")
+    args = parser.parse_args()
+
+    server = ThreadingHTTPServer((args.host, args.port), LauncherHandler)
+    print(f"[DOTCORE-OS] Launcher listening on http://{args.host}:{args.port}")
+    print(f"[DOTCORE-OS] TTS Engine: {TTS.backend_name()} | Live Mirror SSE: /api/events")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[DOTCORE-OS] Shutdown requested.")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

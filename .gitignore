@@ -1,0 +1,10 @@
+# Build artifacts & temporary caches (never commit to Git)
+.build-work/
+dist/
+*.img
+*.img.xz
+*.img.gz
+*.log
+__pycache__/
+*.pyc
+.DS_Store

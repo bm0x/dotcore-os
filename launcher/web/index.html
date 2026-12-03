@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DCORE-PI3B+ // ALPINE BENTO LAUNCHER</title>
+  <!-- Google Fonts declared per DotCore Industrial Design System (fallback to locally bundled fonts on Alpine) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Doto:wght@400..700&family=Space+Grotesk:wght@300;400;500;700&family=Space+Mono:wght@400;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Instrument Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="signal-dot" id="signal-dot" aria-hidden="true"></span>
+        <span class="mono-label device-tag" id="device-name">DCORE-PI3B+</span>
+        <span class="mono-label divider-slash">//</span>
+        <span class="mono-label runtime-tag" id="runtime-mode">[LOADING]</span>
+      </div>
+
+      <!-- Bracket Navigation -->
+      <nav class="bracket-nav" aria-label="Primary Views">
+        <button class="nav-item is-active" data-view="overview">[ OVERVIEW ]</button>
+        <button class="nav-item" data-view="apps">APPS</button>
+        <button class="nav-item" data-view="services">SERVICES</button>
+        <button class="nav-item" data-view="system">SYSTEM</button>
+      </nav>
+
+      <div class="topbar-right">
+        <span class="inline-status" id="inline-status">[READY]</span>
+        <button
+          class="sync-chip"
+          id="sync-toggle"
+          type="button"
+          title="Real-Time Mirror Sync across HDMI and Web"
+        >
+          <span class="mono-label" id="sync-label">SYNC // 1</span>
+        </button>
+        <button
+          class="theme-switch"
+          id="theme-toggle"
+          type="button"
+          aria-label="Toggle Dark and Light Mode"
+          title="Toggle Theme (Key: T)"
+        >
+          <span class="mono-label" id="theme-label">DARK</span>
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </button>
+      </div>
+    </header>
+
+    <!-- VOICE / TTS COMMAND BAR (DotCore Industrial Underline Input) -->
+    <section class="command-bar" aria-label="Voice and TTS Control">
+      <form class="command-form" id="command-form">
+        <span class="mono-label muted cmd-prefix">CMD // TTS</span>
+        <input
+          type="text"
+          id="command-input"
+          class="command-input"
+          placeholder="EJ: ESTADO, MODO CLARO, ABRIR TERMINAL, ACTIVAR DOCKER..."
+          autocomplete="off"
+        />
+        <button type="button" class="icon-btn" id="mic-btn" title="Voice Input (Browser Mic)" aria-label="Voice Input">
+          <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8" /></svg>
+        </button>
+        <button type="button" class="pill-btn-secondary cmd-btn" id="tts-status-btn">SPEAK STATUS</button>
+        <button type="button" class="theme-switch" id="tts-toggle" title="Toggle Spoken TTS Feedback">
+          <span class="mono-label" id="tts-label">TTS ON</span>
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </button>
+      </form>
+    </section>
+
+    <!-- VIEW 1: BENTO OVERVIEW -->
+    <main class="view is-active" id="view-overview">
+      <section class="bento-grid">
+        <!-- HERO UNBOXED CLOCK & STATUS (Asymmetric Left Anchor) -->
+        <article class="bento-tile tile-hero dot-grid-subtle">
+          <div class="tile-header">
+            <span class="mono-label" id="hero-date">--- -- --- ----</span>
+            <span class="mono-label" id="hero-ip">0.0.0.0</span>
+          </div>
+          <div class="hero-clock-row">
+            <div class="hero-clock" id="hero-clock">--:--</div>
+            <span class="hero-seconds" id="hero-seconds">--</span>
+          </div>
+          <div class="hero-meta-row">
+            <div class="meta-pair">
+              <span class="mono-label muted">UPTIME</span>
+              <span class="mono-val" id="hero-uptime">00H 00M</span>
+            </div>
+            <div class="meta-pair">
+              <span class="mono-label muted">LINK</span>
+              <span class="mono-val" id="hero-link">INITIALIZING</span>
+            </div>
+            <div class="meta-pair">
+              <span class="mono-label muted">KERNEL</span>
+              <span class="mono-val">LINUX-RPI 64</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- THERMAL CIRCULAR GAUGE (The ONE Circular Widget Pattern Break) -->
+        <article class="bento-tile tile-thermal">
+          <div class="tile-header">
+            <span class="mono-label">THERMAL</span>
+            <span class="mono-label muted">SO-C</span>
+          </div>
+          <div class="gauge-wrap">
+            <svg class="thermal-gauge" viewBox="0 0 160 160" aria-label="CPU Temperature Gauge">
+              <circle class="gauge-ticks" cx="80" cy="80" r="68" />
+              <circle class="gauge-track" cx="80" cy="80" r="56" />
+              <circle class="gauge-fill" id="thermal-arc" cx="80" cy="80" r="56" />
+            </svg>
+            <div class="gauge-readout">
+              <span class="gauge-number" id="temp-val">--.-</span>
+              <span class="mono-label unit">°C</span>
+            </div>
+          </div>
+          <div class="tile-footer">
+            <span class="mono-label muted">LIMIT 80°C</span>
+            <span class="mono-label" id="temp-state">NOMINAL</span>
+          </div>
+        </article>
+
+        <!-- CPU SPARKLINE + TELEMETRY -->
+        <article class="bento-tile tile-cpu">
+          <div class="tile-header">
+            <span class="mono-label">CPU LOAD // 4X A53</span>
+            <div class="metric-inline">
+              <span class="metric-big" id="cpu-val">--</span>
+              <span class="mono-label unit">%</span>
+            </div>
+          </div>
+          <div class="sparkline-box">
+            <svg class="sparkline-svg" id="cpu-sparkline" viewBox="0 0 320 76" preserveAspectRatio="none">
+              <line class="spark-grid" x1="0" y1="19" x2="320" y2="19" />
+              <line class="spark-grid" x1="0" y1="38" x2="320" y2="38" />
+              <line class="spark-grid" x1="0" y1="57" x2="320" y2="57" />
+              <line class="spark-avg" id="cpu-avg-line" x1="0" y1="38" x2="320" y2="38" />
+              <polyline class="spark-line" id="cpu-poly" points="" />
+            </svg>
+          </div>
+          <div class="tile-footer">
+            <span class="mono-label muted">1.4 GHZ ARM64</span>
+            <span class="mono-label muted" id="cpu-avg-label">AVG --%</span>
+          </div>
+        </article>
+
+        <!-- MEMORY & STORAGE SEGMENTED BARS -->
+        <article class="bento-tile tile-memory">
+          <div class="tile-header">
+            <span class="mono-label">MEMORY // ZRAM</span>
+            <span class="mono-val" id="ram-readout">--- / 924 MB</span>
+          </div>
+          <div class="seg-bar seg-bar-hero" id="ram-bar" aria-label="RAM usage"></div>
+          <div class="sub-metric-row">
+            <span class="mono-label muted">ZRAM COMPRESSED</span>
+            <span class="mono-val" id="zram-readout">-- MB</span>
+          </div>
+
+          <div class="thin-divider"></div>
+
+          <div class="tile-header">
+            <span class="mono-label">STORAGE // ROOT</span>
+            <span class="mono-val" id="disk-readout">-- / -- GB</span>
+          </div>
+          <div class="seg-bar seg-bar-std" id="disk-bar" aria-label="Storage usage"></div>
+        </article>
+
+        <!-- QUICK LAUNCHER BENTO APPS -->
+        <article class="bento-tile tile-apps">
+          <div class="tile-header">
+            <span class="mono-label">LAUNCH // APPS</span>
+            <button class="ghost-link" data-jump="apps">ALL APPS →</button>
+          </div>
+          <div class="app-bento-grid" id="featured-apps"></div>
+        </article>
+
+        <!-- SERVICES MECHANICAL SWITCHBOARD -->
+        <article class="bento-tile tile-services">
+          <div class="tile-header">
+            <span class="mono-label">DAEMONS // OPENRC + DOCKER</span>
+            <span class="mono-label muted" id="svc-count">0/0 ON</span>
+          </div>
+          <div class="service-list" id="overview-services"></div>
+        </article>
+
+        <!-- MEDIA & AUDIO DECK -->
+        <article class="bento-tile tile-media">
+          <div class="tile-header">
+            <span class="mono-label" id="media-source">AUDIO // PIPEWIRE</span>
+            <span class="mono-label" id="media-state">PAUSED</span>
+          </div>
+
+          <div class="media-track">
+            <div class="media-title" id="media-title">NO ACTIVE STREAM</div>
+            <div class="mono-label muted" id="media-artist">AIRPLAY / MPV READY</div>
+          </div>
+
+          <div class="seg-bar seg-bar-compact" id="media-progress"></div>
+
+          <div class="media-controls-row">
+            <div class="media-transport">
+              <button class="icon-btn" data-media="prev" aria-label="Previous">
+                <svg viewBox="0 0 24 24"><path d="M6 6v12M18 6l-9 6 9 6V6z" /></svg>
+              </button>
+              <button class="pill-btn-primary" id="media-play-btn" data-media="toggle">PLAY</button>
+              <button class="icon-btn" data-media="next" aria-label="Next">
+                <svg viewBox="0 0 24 24"><path d="M18 6v12M6 6l9 6-9 6V6z" /></svg>
+              </button>
+            </div>
+
+            <div class="volume-deck">
+              <button class="icon-btn" id="vol-down" aria-label="Volume Down">
+                <svg viewBox="0 0 24 24"><path d="M5 12h14" /></svg>
+              </button>
+              <button class="vol-readout-btn" id="vol-mute" title="Toggle Mute">
+                <span class="mono-label muted">VOL</span>
+                <span class="mono-val" id="vol-val">--%</span>
+              </button>
+              <button class="icon-btn" id="vol-up" aria-label="Volume Up">
+                <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg>
+              </button>
+            </div>
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <!-- VIEW 2: ALL APPS -->
+    <main class="view" id="view-apps">
+      <section class="section-head">
+        <div>
+          <span class="mono-label muted">WAYLAND // LABWC SESSION</span>
+          <h1 class="display-title">APPLICATIONS</h1>
+        </div>
+        <div class="segmented-control" id="app-filter">
+          <button class="seg-opt is-active" data-cat="ALL">ALL</button>
+          <button class="seg-opt" data-cat="DESKTOP">DESKTOP</button>
+          <button class="seg-opt" data-cat="MEDIA">MEDIA</button>
+          <button class="seg-opt" data-cat="ENTERTAINMENT">RETRO</button>
+          <button class="seg-opt" data-cat="SERVER">HOME / OPS</button>
+        </div>
+      </section>
+      <section class="full-apps-grid" id="all-apps-grid"></section>
+    </main>
+
+    <!-- VIEW 3: SERVICES & SCRIPTS -->
+    <main class="view" id="view-services">
+      <section class="section-head">
+        <div>
+          <span class="mono-label muted">SERVER CONTROL // ZERO BLOAT</span>
+          <h1 class="display-title">SERVICES &amp; OPS</h1>
+        </div>
+        <span class="mono-label" id="services-view-status">[ACTIVE]</span>
+      </section>
+      <div class="two-col-grid">
+        <article class="bento-tile">
+          <div class="tile-header">
+            <span class="mono-label">SERVICE SWITCHBOARD</span>
+            <span class="mono-label muted">OPENRC / DOCKER</span>
+          </div>
+          <div class="service-list" id="full-services-list"></div>
+        </article>
+
+        <article class="bento-tile">
+          <div class="tile-header">
+            <span class="mono-label">MAINTENANCE SCRIPTS</span>
+            <span class="mono-label muted">ALPINE TOOLS</span>
+          </div>
+          <div class="scripts-list" id="scripts-list"></div>
+        </article>
+      </div>
+    </main>
+
+    <!-- VIEW 4: SYSTEM & POWER -->
+    <main class="view" id="view-system">
+      <section class="section-head">
+        <div>
+          <span class="mono-label muted">HARDWARE // RASPBERRY PI 3B+</span>
+          <h1 class="display-title">SYSTEM</h1>
+        </div>
+        <div class="power-actions">
+          <button class="pill-btn-secondary" id="btn-reboot">REBOOT</button>
+          <button class="pill-btn-destructive" id="btn-poweroff">POWER OFF</button>
+        </div>
+      </section>
+
+      <div class="two-col-grid">
+        <article class="bento-tile">
+          <div class="tile-header">
+            <span class="mono-label">SPECIFICATIONS</span>
+            <span class="mono-label muted">AARCH64</span>
+          </div>
+          <div class="stat-rows" id="system-specs"></div>
+        </article>
+
+        <article class="bento-tile">
+          <div class="tile-header">
+            <span class="mono-label">KEYBOARD SHORTCUTS</span>
+            <span class="mono-label muted">HDMI + LABWC</span>
+          </div>
+          <div class="stat-rows">
+            <div class="stat-row"><span class="mono-label muted">SWITCH VIEWS</span><span class="mono-val">KEYS 1 — 4</span></div>
+            <div class="stat-row"><span class="mono-label muted">DARK / LIGHT MODE</span><span class="mono-val">KEY T</span></div>
+            <div class="stat-row"><span class="mono-label muted">RETURN TO LAUNCHER</span><span class="mono-val">SUPER + HOME</span></div>
+            <div class="stat-row"><span class="mono-label muted">CLOSE ACTIVE APP</span><span class="mono-val">ALT + F4</span></div>
+            <div class="stat-row"><span class="mono-label muted">QUICK TERMINAL</span><span class="mono-val">SUPER + ENTER</span></div>
+          </div>
+        </article>
+      </div>
+
+      <!-- OTA UPDATES & INSTANT RECOVERY (GitHub Public / Private + Auto-Rollback) -->
+      <section class="ota-section">
+        <div class="two-col-grid">
+          <article class="bento-tile">
+            <div class="tile-header">
+              <span class="mono-label">OTA UPDATES // GITHUB</span>
+              <span class="mono-label" id="ota-badge">[SYNCED]</span>
+            </div>
+
+            <form class="ota-form" id="ota-config-form">
+              <label class="field-group">
+                <span class="mono-label muted">REPOSITORY (OWNER/REPO)</span>
+                <input
+                  type="text"
+                  id="ota-repo"
+                  class="command-input"
+                  placeholder="USUARIO/DOTCORE-OS-OS"
+                  autocomplete="off"
+                />
+              </label>
+
+              <div class="field-row">
+                <label class="field-group">
+                  <span class="mono-label muted">BRANCH</span>
+                  <input type="text" id="ota-branch" class="command-input" value="main" autocomplete="off" />
+                </label>
+                <label class="field-group">
+                  <span class="mono-label muted">PRIVATE PAT (OPTIONAL)</span>
+                  <input
+                    type="password"
+                    id="ota-token"
+                    class="command-input"
+                    placeholder="GITHUB_PAT_..."
+                    autocomplete="off"
+                  />
+                </label>
+              </div>
+
+              <div class="ota-actions">
+                <button type="submit" class="pill-btn-secondary">SAVE REPO</button>
+                <button type="button" class="pill-btn-secondary" id="ota-check-btn">CHECK</button>
+                <button type="button" class="pill-btn-primary" id="ota-update-btn">UPDATE + REBOOT</button>
+              </div>
+            </form>
+          </article>
+
+          <article class="bento-tile">
+            <div class="tile-header">
+              <span class="mono-label">INSTANT RECOVERY // SNAPSHOTS</span>
+              <span class="mono-label muted" id="ota-current-ver">ACTIVE: ---</span>
+            </div>
+
+            <div class="stat-rows" id="ota-meta-rows"></div>
+            <div class="thin-divider"></div>
+            <div class="snapshot-list" id="ota-snapshots"></div>
+
+            <div class="ota-actions">
+              <button type="button" class="pill-btn-destructive" id="ota-rollback-btn">INSTANT ROLLBACK</button>
+            </div>
+          </article>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- LAUNCH TRANSITION CURTAIN (Bridges Web UI <-> Native Wayland App Handoff) -->
+  <div class="launch-curtain" id="launch-curtain" hidden aria-live="polite">
+    <div class="launch-panel dot-grid-subtle">
+      <div class="tile-header">
+        <span class="mono-label">WAYLAND // HANDOFF</span>
+        <span class="signal-dot is-pulsing" aria-hidden="true"></span>
+      </div>
+      <div class="launch-name" id="launch-curtain-name">TERMINAL</div>
+      <div class="seg-bar seg-bar-std" id="launch-curtain-bar"></div>
+      <span class="mono-label muted" id="launch-curtain-sub">[ALLOCATING COMPOSITOR SURFACE]</span>
+    </div>
+  </div>
+
+  <!-- POWER CONFIRMATION MODAL (Flat, 1px Border, No Shadow per DotCore Industrial Spec) -->
+  <div class="modal-backdrop" id="power-modal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-head">
+        <span class="mono-label" id="modal-title">CONFIRM ACTION</span>
+        <button class="ghost-link" id="modal-close">[ X ]</button>
+      </div>
+      <p class="modal-body" id="modal-desc">EXECUTE SYSTEM POWER COMMAND?</p>
+      <div class="modal-foot">
+        <button class="pill-btn-secondary" id="modal-cancel">CANCEL</button>
+        <button class="pill-btn-destructive" id="modal-confirm">CONFIRM</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

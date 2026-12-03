@@ -1,0 +1,302 @@
+name: DotCore OS CI & RPi3B+ Image Builder
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub runner architecture (ubuntu-24.04 works on all plans; ubuntu-24.04-arm is native ARM64)"
+        type: choice
+        options:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+        default: ubuntu-24.04
+      img_size_mb:
+        description: "Base raw .img size in MB (auto-expands to 100% of SD/USB on 1st boot)"
+        type: string
+        default: "3072"
+      keymap:
+        description: "Console keyboard layout (es, us, latam)"
+        type: string
+        default: "es"
+      hostname:
+        description: "Device hostname on network"
+        type: string
+        default: "dotcore-pi3"
+      pi_user:
+        description: "Default non-root Wayland/Launcher user"
+        type: string
+        default: "pi"
+      ota_repo:
+        description: "Optional GitHub repo (owner/repo) for one-tap OTA updates (defaults to current repo)"
+        type: string
+        default: ""
+      ota_branch:
+        description: "Branch to track for OTA updates"
+        type: string
+        default: "main"
+      disable_ssh_password:
+        description: "Disable SSH password login (enable ONLY if SSH_PUBLIC_KEY secret is configured)"
+        type: boolean
+        default: false
+      publish_release:
+        description: "Create/update a GitHub Release with the compiled .img.xz + SHA256"
+        type: boolean
+        default: true
+
+# Default least-privilege permissions across workflow
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ============================================================================
+  # STAGE 1 — Fast Static Analysis, ShellCheck, LF & Python Integration Suite
+  # Runs on every push, PR, tag, and manual dispatch (~20 seconds)
+  # ============================================================================
+  ci-validate:
+    name: Validate Scripts, UI, SSE & OTA Suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      - name: Verify pure Unix LF line endings on all shell & boot files
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          bad = []
+          for p in list(pathlib.Path(".").rglob("*.sh")) + [pathlib.Path("alpine-setup/usercfg.txt")]:
+              if b"\r" in p.read_bytes():
+                  bad.append(str(p))
+          if bad:
+              print("CRLF line endings detected in:", bad)
+              sys.exit(1)
+          print("OK: All shell scripts and boot configs use pure Unix LF.")
+          PY
+
+      - name: Run ShellCheck on all Alpine, OTA & Image Builder scripts
+        run: |
+          shellcheck -x \
+            alpine-setup/01-install-os-stack.sh \
+            alpine-setup/02-configure-kiosk-service.sh \
+            ota/dotcore-ota.sh \
+            image-builder/build-img.sh \
+            image-builder/verify-img.sh
+
+      - name: Run Python syntax, JSON schema, SSE Mirror & OTA Rollback test suite
+        run: |
+          python3 -m py_compile launcher/server.py launcher/kiosk-view.py
+          python3 - <<'PY'
+          import json, pathlib, sys
+          cfg = json.loads(pathlib.Path("launcher/config.json").read_text(encoding="utf-8"))
+          ota_cfg = json.loads(pathlib.Path("ota/ota-config.json").read_text(encoding="utf-8"))
+          assert len(cfg["apps"]) >= 6 and len(cfg["services"]) >= 4
+
+          sys.path.insert(0, "launcher")
+          import server
+          q = server.BROKER.subscribe()
+          snap = server.COLLECTOR.snapshot(cfg)
+          ui = server.COLLECTOR.update_ui_state({"view": "apps", "theme": "light", "motion": "fluid"})
+          launch = server.COLLECTOR.launch_app(cfg, "terminal")
+
+          orig_ota = pathlib.Path("ota/ota-config.json").read_text(encoding="utf-8")
+          try:
+              server.OTA.save_config({"repo": "test/dotcore-os", "branch": "main", "auto_reboot": True})
+              chk = server.COLLECTOR.execute_voice_command(cfg, "buscar actualizaciones")
+              upd = server.COLLECTOR.execute_voice_command(cfg, "actualizar sistema")
+              rb = server.COLLECTOR.execute_voice_command(cfg, "recuperar version anterior")
+              assert chk["ok"] and upd["ok"] and rb["ok"]
+          finally:
+              pathlib.Path("ota/ota-config.json").write_text(orig_ota, encoding="utf-8")
+
+          events = []
+          while not q.empty():
+              events.append(q.get_nowait().splitlines()[0])
+          server.BROKER.unsubscribe(q)
+          assert "event: ui_sync" in events and "event: launch_transition" in events
+          print("CI SUITE PASSED | Events verified:", events)
+          PY
+
+  # ============================================================================
+  # STAGE 2 — Zero-Touch Persistent ext4 .IMG Builder, Verifier & Publisher
+  # Runs automatically on every push to main/master, v* tags, and manual dispatch
+  # ============================================================================
+  build-image:
+    name: Build & Verify Zero-Touch RPi 3B+ IMG
+    needs: ci-validate
+    if: github.event_name != 'pull_request' && !contains(github.event.head_commit.message, '[skip img]')
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Register QEMU ARM64 binfmt (skipped automatically on native ARM64 runner)
+        if: runner.arch != 'ARM64'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Install disk partitioning, filesystem & compression tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            parted \
+            dosfstools \
+            e2fsprogs \
+            util-linux \
+            cpio \
+            zstd \
+            xxd \
+            curl \
+            tar \
+            xz-utils
+
+      - name: Cache official Alpine Linux aarch64 release tarballs
+        uses: actions/cache@v4
+        with:
+          path: .build-work/cache
+          key: alpine-aarch64-cache-${{ hashFiles('image-builder/build-img.sh') }}
+          restore-keys: |
+            alpine-aarch64-cache-
+
+      - name: Build 100% Zero-Touch Persistent ext4 Image
+        env:
+          IMG_SIZE_MB: ${{ inputs.img_size_mb || '3072' }}
+          KEYMAP: ${{ inputs.keymap || 'es' }}
+          HOSTNAME_VAL: ${{ inputs.hostname || 'dotcore-pi3' }}
+          PI_USER: ${{ inputs.pi_user || 'pi' }}
+          OTA_REPO: ${{ inputs.ota_repo || github.repository }}
+          OTA_BRANCH: ${{ inputs.ota_branch || 'main' }}
+          DISABLE_SSH_PASSWORD: ${{ inputs.disable_ssh_password && 'true' || 'false' }}
+          # Optional GitHub Repository Secrets (configure under Settings -> Secrets -> Actions):
+          WIFI_SSID: ${{ secrets.WIFI_SSID }}
+          WIFI_PASS: ${{ secrets.WIFI_PASS }}
+          PI_PASS: ${{ secrets.PI_PASS }}
+          ROOT_PASS: ${{ secrets.ROOT_PASS }}
+          OTA_TOKEN: ${{ secrets.OTA_TOKEN }}
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          # Apply safe defaults when optional secrets are not set
+          export PI_PASS="${PI_PASS:-alpine}"
+          export ROOT_PASS="${ROOT_PASS:-alpine}"
+
+          chmod +x image-builder/build-img.sh image-builder/verify-img.sh
+          sudo -E ./image-builder/build-img.sh
+
+      - name: Run 8-Point Post-Build Image Integrity Verification (fsck, UUID, ext4 initramfs, OpenRC)
+        env:
+          PI_USER: ${{ inputs.pi_user || 'pi' }}
+        run: |
+          sudo -E ./image-builder/verify-img.sh dist/dotcore-os-rpi3bplus.img
+
+      - name: Compress Image (.img.xz), Compute SHA-256 & Generate RPi Imager Manifest
+        id: package
+        run: |
+          set -euo pipefail
+          RAW_IMG="dist/dotcore-os-rpi3bplus.img"
+          XZ_IMG="dist/dotcore-os-rpi3bplus.img.xz"
+
+          RAW_BYTES=$(stat -c%s "${RAW_IMG}")
+          RAW_SHA256=$(sha256sum "${RAW_IMG}" | awk '{print $1}')
+
+          echo "Compressing ${RAW_IMG} with multi-threaded xz..."
+          xz -T0 -6 -k "${RAW_IMG}"
+          rm -f "${RAW_IMG}"
+
+          XZ_BYTES=$(stat -c%s "${XZ_IMG}")
+          XZ_SHA256=$(sha256sum "${XZ_IMG}" | awk '{print $1}')
+          (cd dist && sha256sum dotcore-os-rpi3bplus.img.xz > dotcore-os-rpi3bplus.img.xz.sha256)
+
+          # Generate Raspberry Pi Imager custom repository manifest
+          python3 - <<PY
+          import json, pathlib, time
+          manifest = {
+            "os_list": [
+              {
+                "name": "DotCore OS (Raspberry Pi 3B+ 64-bit)",
+                "description": "Persistent ext4 Alpine Linux + Wayland GLES2 + DotCore Bento Launcher + Live SSE Mirror + Offline TTS + Atomic OTA",
+                "url": "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/dotcore-os-rpi3bplus.img.xz",
+                "release_date": time.strftime("%Y-%m-%d"),
+                "extract_size": int("${RAW_BYTES}"),
+                "extract_sha256": "${RAW_SHA256}",
+                "image_download_size": int("${XZ_BYTES}"),
+                "image_download_sha256": "${XZ_SHA256}",
+                "devices": ["pi3-64bit"]
+              }
+            ]
+          }
+          pathlib.Path("dist/rpi-imager-custom.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+          PY
+
+          XZ_MB=$(awk "BEGIN {printf \"%.1f\", ${XZ_BYTES}/1048576}")
+          RAW_MB=$(awk "BEGIN {printf \"%.0f\", ${RAW_BYTES}/1048576}")
+
+          {
+            echo "## DotCore OS RPi 3B+ Build Complete"
+            echo ""
+            echo "| Metric | Value |"
+            echo "|---|---|"
+            echo "| **Artifact** | \`dotcore-os-rpi3bplus.img.xz\` |"
+            echo "| **Compressed Size** | **${XZ_MB} MB** (expands from ${RAW_MB} MB to 100% of SD/USB on 1st boot) |"
+            echo "| **SHA-256 (\`.img.xz\`)** | \`${XZ_SHA256}\` |"
+            echo "| **Keyboard / Hostname** | \`${{ inputs.keymap || 'es' }}\` / \`${{ inputs.hostname || 'dotcore-pi3' }}\` |"
+            echo "| **OTA Repository** | \`${{ inputs.ota_repo || github.repository }}\` (\`${{ inputs.ota_branch || 'main' }}\`) |"
+            echo "| **Integrity Verification** | **8/8 Passed** (MBR \`0x55AA\`, \`fsck.vfat\`, \`e2fsck\`, \`ext4\` initramfs, UUID, OpenRC) |"
+            echo ""
+            echo "### How to Flash (Zero Manual Commands on Pi)"
+            echo "1. Download **\`dotcore-os-rpi3bplus-img\`** from Artifacts below (extract \`.zip\` if downloaded from Artifacts tab; keep \`.img.xz\` as-is!)."
+            echo "2. Open **Raspberry Pi Imager** → *Choose OS* → *Use custom* → select \`dotcore-os-rpi3bplus.img.xz\` (do **not** apply OS customization)."
+            echo "3. Flash onto your microSD or USB drive, insert into your **Raspberry Pi 3B+**, and power on — boots straight into DotCore Bento Launcher!"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate Cryptographic Build Provenance Attestation
+        if: github.repository_visibility == 'public'
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/dotcore-os-rpi3bplus.img.xz
+
+      - name: Upload Flashable Image, Checksum & RPi Imager Manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: dotcore-os-rpi3bplus-img
+          path: |
+            dist/dotcore-os-rpi3bplus.img.xz
+            dist/dotcore-os-rpi3bplus.img.xz.sha256
+            dist/rpi-imager-custom.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release (automatic on push to main, v* tag, or manual dispatch)
+        if: github.event_name == 'push' || inputs.publish_release != false
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('build-{0}', github.run_number) }}
+          name: "DotCore OS RPi 3B+ (${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('Build #{0}', github.run_number) }})"
+          make_latest: true
+          generate_release_notes: true
+          files: |
+            dist/dotcore-os-rpi3bplus.img.xz
+            dist/dotcore-os-rpi3bplus.img.xz.sha256
+            dist/rpi-imager-custom.json

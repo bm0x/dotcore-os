@@ -1,0 +1,18 @@
+# DotCore OS — Raspberry Pi 3B+ Boot Configuration
+# Copy this file to the FAT32 boot partition of your Alpine SD card as: usercfg.txt
+
+# 64-bit ARMv8 mode
+arm_64bit=1
+
+# Hardware-accelerated VideoCore IV KMS/DRM graphics for Wayland (labwc + cog + mpv + retroarch)
+dtoverlay=vc4-kms-v3d
+max_framebuffers=2
+gpu_mem=128
+
+# Audio & clean technical boot
+dtparam=audio=on
+disable_splash=1
+boot_delay=0
+
+# Optional: uncomment if your HDMI monitor needs hotplug forced at boot
+# hdmi_force_hotplug=1

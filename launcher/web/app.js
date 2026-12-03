@@ -1,0 +1,789 @@
+/* ==========================================================================
+   DotCore OS Alpine Bento Launcher — Frontend Controller
+   - Zero external JS dependencies
+   - Real-Time Multi-Display Mirror Sync over SSE (/api/events)
+   - Offline Alpine TTS (Piper / espeak-ng) + Browser Web Speech fallback
+   ========================================================================== */
+
+(() => {
+  const ICONS = {
+    terminal: '<path d="M4 17l6-6-6-6M12 19h8" />',
+    globe: '<circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />',
+    folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />',
+    play: '<path d="M7 5l12 7-12 7V5z" />',
+    tv: '<rect x="3" y="6" width="18" height="12" rx="2" /><path d="M8 21h8" />',
+    gamepad: '<rect x="3" y="8" width="18" height="9" rx="4" /><path d="M8 10v4M6 12h4M16 11h.01M18 13h.01" />',
+    home: '<path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9z" />',
+    shield: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z" />',
+  };
+
+  let currentView = "overview";
+  let currentAppCategory = "ALL";
+  let mirrorSync = true;
+  let ttsEnabled = true;
+  let lastState = null;
+  let pendingPowerAction = null;
+  let sseSource = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  /* Inline Status (No Toasts — DotCore Industrial Spec) */
+  function setStatus(msg, tone = "neutral") {
+    const el = $("inline-status");
+    el.textContent = `[${msg.toUpperCase()}]`;
+    el.classList.remove("is-alert", "is-ok");
+    if (tone === "alert") el.classList.add("is-alert");
+    if (tone === "ok") el.classList.add("is-ok");
+  }
+
+  /* Optional Browser Speech Fallback when running in Preview Mode */
+  function speakInBrowserIfNeeded(ttsPayload) {
+    if (!ttsPayload || !ttsPayload.spoken || !ttsPayload.text) return;
+    if (ttsPayload.engine !== "BROWSER SPEECH") return;
+    if (!("speechSynthesis" in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(ttsPayload.text);
+      utter.lang = "es-ES";
+      utter.rate = 1.05;
+      window.speechSynthesis.speak(utter);
+    } catch (_) {}
+  }
+
+  /* Shared UI State Sync */
+  async function pushUiPatch(patch) {
+    if (!mirrorSync && !("mirror_sync" in patch) && !("tts_enabled" in patch)) return;
+    try {
+      await postJson("/api/ui", { ...patch, source: "client" });
+    } catch (_) {}
+  }
+
+  function flashSignalLed() {
+    const dot = $("signal-dot");
+    if (!dot) return;
+    dot.classList.add("is-tx");
+    setTimeout(() => dot.classList.remove("is-tx"), 140);
+  }
+
+  /* Synchronized Wayland <-> Web Launch Curtain Choreography */
+  let curtainTimer = null;
+  function playLaunchCurtain(name, subtitle) {
+    const curtain = $("launch-curtain");
+    const bar = $("launch-curtain-bar");
+    if (!curtain || !bar) return;
+
+    $("launch-curtain-name").textContent = (name || "APP").toUpperCase();
+    $("launch-curtain-sub").textContent = `[${(subtitle || "WAYLAND SURFACE").toUpperCase()}]`;
+    curtain.hidden = false;
+
+    const steps = [25, 55, 85, 100];
+    steps.forEach((pct, idx) => {
+      setTimeout(() => renderSegmentedBar(bar, pct, 24, "neutral"), idx * 75);
+    });
+
+    if (curtainTimer) clearTimeout(curtainTimer);
+    curtainTimer = setTimeout(() => {
+      curtain.hidden = true;
+    }, 520);
+  }
+
+  function applySyncedUi(ui) {
+    if (!ui) return;
+
+    if (typeof ui.mirror_sync === "boolean") {
+      mirrorSync = ui.mirror_sync;
+    }
+    if (typeof ui.tts_enabled === "boolean") {
+      ttsEnabled = ui.tts_enabled;
+      $("tts-toggle").classList.toggle("is-on", ttsEnabled);
+      $("tts-label").textContent = ttsEnabled ? "TTS ON" : "TTS OFF";
+    }
+    if (ui.motion) {
+      document.documentElement.setAttribute("data-motion", ui.motion);
+    }
+
+    const count = ui.synced_displays || 1;
+    $("sync-label").textContent = mirrorSync ? `SYNC // ${count}` : "SYNC OFF";
+    $("sync-toggle").classList.toggle("is-synced", mirrorSync);
+
+    if (!mirrorSync) return;
+
+    if (ui.theme && document.documentElement.getAttribute("data-theme") !== ui.theme) {
+      applyThemeLocal(ui.theme);
+    }
+    if (ui.view && ui.view !== currentView) {
+      setViewLocal(ui.view);
+    }
+    if (ui.app_category && ui.app_category !== currentAppCategory) {
+      setCategoryLocal(ui.app_category);
+    }
+  }
+
+  /* Connect SSE Stream for Instant Real-Time Mirroring */
+  function connectSSE() {
+    if (sseSource) sseSource.close();
+    sseSource = new EventSource("/api/events");
+
+    sseSource.addEventListener("ui_sync", (evt) => {
+      flashSignalLed();
+      try {
+        const ui = JSON.parse(evt.data);
+        applySyncedUi(ui);
+      } catch (_) {}
+    });
+
+    sseSource.addEventListener("launch_transition", (evt) => {
+      flashSignalLed();
+      try {
+        const info = JSON.parse(evt.data);
+        playLaunchCurtain(info.name, info.subtitle);
+      } catch (_) {}
+    });
+
+    sseSource.addEventListener("state_dirty", (evt) => {
+      try {
+        const info = JSON.parse(evt.data);
+        if (info.status) setStatus(info.status, "ok");
+        if (info.tts) speakInBrowserIfNeeded(info.tts);
+      } catch (_) {}
+      refresh();
+    });
+
+    sseSource.addEventListener("tts_speak", (evt) => {
+      try {
+        const tts = JSON.parse(evt.data);
+        setStatus(`TTS // ${tts.engine}`, "ok");
+        speakInBrowserIfNeeded(tts);
+      } catch (_) {}
+    });
+
+    sseSource.onerror = () => {
+      setStatus("SYNC RECONNECTING", "alert");
+    };
+  }
+
+  /* Theme Handling */
+  function applyThemeLocal(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    $("theme-label").textContent = theme.toUpperCase();
+    try {
+      localStorage.setItem("dotcore-theme", theme);
+    } catch (_) {}
+  }
+
+  function toggleTheme() {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    const next = cur === "dark" ? "light" : "dark";
+    applyThemeLocal(next);
+    setStatus(`MODE // ${next}`);
+    pushUiPatch({ theme: next });
+  }
+
+  /* Navigation */
+  function setViewLocal(viewName) {
+    currentView = viewName;
+    document.querySelectorAll(".view").forEach((v) => {
+      v.classList.toggle("is-active", v.id === `view-${viewName}`);
+    });
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      const name = btn.dataset.view;
+      const active = name === viewName;
+      btn.classList.toggle("is-active", active);
+      btn.textContent = active ? `[ ${name.toUpperCase()} ]` : name.toUpperCase();
+    });
+  }
+
+  function setView(viewName) {
+    setViewLocal(viewName);
+    pushUiPatch({ view: viewName });
+  }
+
+  function setCategoryLocal(cat) {
+    currentAppCategory = cat;
+    document.querySelectorAll("#app-filter .seg-opt").forEach((b) => {
+      b.classList.toggle("is-active", b.dataset.cat === cat);
+    });
+    if (lastState) renderAllApps(lastState.apps);
+  }
+
+  function setCategory(cat) {
+    setCategoryLocal(cat);
+    pushUiPatch({ app_category: cat });
+  }
+
+  /* Segmented Progress Bar Builder */
+  function renderSegmentedBar(container, percent, count, mode = "auto") {
+    if (container.childElementCount !== count) {
+      container.innerHTML = "";
+      for (let i = 0; i < count; i++) {
+        const block = document.createElement("span");
+        block.className = "seg-block";
+        container.appendChild(block);
+      }
+    }
+    const filledCount = Math.round((Math.max(0, Math.min(100, percent)) / 100) * count);
+    let fillClass = "is-filled";
+    if (mode === "auto") {
+      if (percent >= 85) fillClass = "is-hot";
+      else if (percent >= 68) fillClass = "is-warn";
+      else fillClass = "is-filled";
+    } else if (mode === "good") {
+      fillClass = "is-good";
+    }
+
+    Array.from(container.children).forEach((el, idx) => {
+      el.className = idx < filledCount ? `seg-block ${fillClass}` : "seg-block";
+    });
+  }
+
+  /* Sparkline Builder */
+  function renderSparkline(history) {
+    if (!history || !history.length) return;
+    const width = 320;
+    const height = 76;
+    const step = width / Math.max(history.length - 1, 1);
+    const pts = history
+      .map((val, idx) => {
+        const x = (idx * step).toFixed(1);
+        const y = (height - (Math.max(0, Math.min(100, val)) / 100) * (height - 8) - 4).toFixed(1);
+        return `${x},${y}`;
+      })
+      .join(" ");
+    $("cpu-poly").setAttribute("points", pts);
+
+    const avg = Math.round(history.reduce((a, b) => a + b, 0) / history.length);
+    const avgY = (height - (avg / 100) * (height - 8) - 4).toFixed(1);
+    $("cpu-avg-line").setAttribute("y1", avgY);
+    $("cpu-avg-line").setAttribute("y2", avgY);
+    $("cpu-avg-label").textContent = `AVG ${avg}%`;
+  }
+
+  /* Thermal Circular Gauge */
+  function renderThermalGauge(tempC) {
+    const circumference = 2 * Math.PI * 56;
+    const clamped = Math.max(20, Math.min(85, tempC));
+    const ratio = (clamped - 20) / 65;
+    const offset = circumference * (1 - ratio);
+    const arc = $("thermal-arc");
+    const valEl = $("temp-val");
+    const stateEl = $("temp-state");
+
+    arc.style.strokeDashoffset = offset.toFixed(1);
+    valEl.textContent = tempC.toFixed(1);
+
+    valEl.classList.remove("val-good", "val-warn", "val-hot");
+    stateEl.classList.remove("val-good", "val-warn", "val-hot");
+
+    if (tempC >= 72) {
+      arc.style.stroke = "var(--accent)";
+      valEl.classList.add("val-hot");
+      stateEl.classList.add("val-hot");
+      stateEl.textContent = "HOT";
+    } else if (tempC >= 60) {
+      arc.style.stroke = "var(--warning)";
+      valEl.classList.add("val-warn");
+      stateEl.classList.add("val-warn");
+      stateEl.textContent = "WARM";
+    } else {
+      arc.style.stroke = "var(--text-display)";
+      stateEl.classList.add("val-good");
+      stateEl.textContent = "NOMINAL";
+    }
+  }
+
+  /* App Card Builder */
+  function createAppCard(app) {
+    const btn = document.createElement("button");
+    btn.className = "app-card";
+    btn.type = "button";
+    btn.innerHTML = `
+      <div class="app-card-top">
+        <svg class="app-icon" viewBox="0 0 24 24">${ICONS[app.icon] || ICONS.terminal}</svg>
+        <span class="mono-label muted">${app.category}</span>
+      </div>
+      <div>
+        <div class="app-title">${app.name}</div>
+        <div class="mono-label muted">${app.subtitle}</div>
+      </div>
+    `;
+    btn.addEventListener("click", () => launchApp(app));
+    return btn;
+  }
+
+  /* Service Row Builder */
+  function createServiceRow(svc) {
+    const row = document.createElement("div");
+    row.className = "service-row";
+    row.innerHTML = `
+      <div class="service-meta">
+        <span class="mono-val">${svc.label}</span>
+        <span class="mono-label muted">${svc.detail} // <span class="${svc.active ? "val-good" : ""}">${svc.active ? "ON" : "OFF"}</span></span>
+      </div>
+      <button type="button" class="service-toggle-btn ${svc.active ? "is-on" : ""}" aria-pressed="${svc.active}">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+      </button>
+    `;
+    row.querySelector("button").addEventListener("click", () => toggleService(svc.id));
+    return row;
+  }
+
+  /* API Actions */
+  async function postJson(url, payload) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return res.json();
+  }
+
+  async function launchApp(app) {
+    setStatus(`LAUNCHING ${app.name}...`);
+    try {
+      const data = await postJson("/api/apps/launch", { id: app.id });
+      setStatus(data.message || `LAUNCHED ${app.name}`, data.ok ? "ok" : "alert");
+    } catch (_) {
+      setStatus("ERROR: LAUNCH FAILED", "alert");
+    }
+  }
+
+  async function toggleService(id) {
+    setStatus(`TOGGLING ${id}...`);
+    try {
+      const data = await postJson("/api/services/toggle", { id });
+      setStatus(`${id} ${data.message || "UPDATED"}`, data.ok ? "ok" : "alert");
+      await refresh();
+    } catch (_) {
+      setStatus("ERROR: SERVICE FAIL", "alert");
+    }
+  }
+
+  async function runScript(script) {
+    setStatus(`RUNNING ${script.name}...`);
+    try {
+      const data = await postJson("/api/scripts/run", { id: script.id });
+      setStatus(data.message || "DONE", data.ok ? "ok" : "alert");
+    } catch (_) {
+      setStatus("ERROR: SCRIPT FAIL", "alert");
+    }
+  }
+
+  async function adjustAudio(patch) {
+    try {
+      await postJson("/api/audio", patch);
+      await refresh();
+    } catch (_) {
+      setStatus("ERROR: AUDIO", "alert");
+    }
+  }
+
+  async function triggerMedia(action) {
+    try {
+      await postJson("/api/media", { action });
+      await refresh();
+    } catch (_) {
+      setStatus("ERROR: MEDIA", "alert");
+    }
+  }
+
+  async function sendCommand(text) {
+    const clean = text.trim();
+    if (!clean) return;
+    setStatus(`EXEC // ${clean.slice(0, 18)}`);
+    try {
+      const data = await postJson("/api/command", { text: clean });
+      setStatus(data.message || "OK", data.ok ? "ok" : "alert");
+      await refresh();
+    } catch (_) {
+      setStatus("ERROR: COMMAND FAIL", "alert");
+    }
+  }
+
+  /* Browser Mic Speech-to-Command (Hands-free remote control from phone/PC) */
+  function startVoiceInput() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      setStatus("MIC UNSUPPORTED — TYPE CMD", "alert");
+      $("command-input").focus();
+      return;
+    }
+    const rec = new SR();
+    rec.lang = "es-ES";
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    const btn = $("mic-btn");
+    btn.classList.add("is-listening");
+    setStatus("LISTENING...", "alert");
+
+    rec.onresult = (e) => {
+      const transcript = e.results[0][0].transcript;
+      $("command-input").value = transcript;
+      sendCommand(transcript);
+    };
+    rec.onerror = () => setStatus("MIC ERROR", "alert");
+    rec.onend = () => btn.classList.remove("is-listening");
+    rec.start();
+  }
+
+  /* Render Full State */
+  function render(state) {
+    lastState = state;
+
+    $("device-name").textContent = state.device?.name || "DCORE-PI3B+";
+    $("runtime-mode").textContent = `[${state.runtime_mode}]`;
+    applySyncedUi(state.ui);
+
+    // Clock & Hero
+    $("hero-clock").textContent = state.time.hhmm;
+    $("hero-seconds").textContent = state.time.seconds;
+    $("hero-date").textContent = state.time.date;
+    $("hero-ip").textContent = state.network.ip;
+    $("hero-uptime").textContent = state.uptime;
+    $("hero-link").textContent = state.network.link;
+
+    // Thermal + CPU
+    renderThermalGauge(state.cpu.temp_c);
+    $("cpu-val").textContent = Math.round(state.cpu.percent);
+    renderSparkline(state.cpu.history);
+
+    // Memory & Storage
+    $("ram-readout").textContent = `${state.memory.used_mb} / ${state.memory.total_mb} MB`;
+    $("zram-readout").textContent = `${state.memory.zram_mb} MB`;
+    renderSegmentedBar($("ram-bar"), state.memory.percent, 24, "auto");
+
+    $("disk-readout").textContent = `${state.storage.used_gb} / ${state.storage.total_gb} GB`;
+    renderSegmentedBar($("disk-bar"), state.storage.percent, 24, "auto");
+
+    // Featured Apps
+    const featWrap = $("featured-apps");
+    if (featWrap.childElementCount === 0) {
+      state.apps.filter((a) => a.featured).slice(0, 4).forEach((app) => {
+        featWrap.appendChild(createAppCard(app));
+      });
+    }
+
+    renderAllApps(state.apps);
+
+    // Services
+    const onCount = state.services.filter((s) => s.active).length;
+    $("svc-count").textContent = `${onCount}/${state.services.length} ON`;
+    $("services-view-status").textContent = `[${onCount} ACTIVE]`;
+
+    const ovSvc = $("overview-services");
+    ovSvc.innerHTML = "";
+    state.services.slice(0, 4).forEach((s) => ovSvc.appendChild(createServiceRow(s)));
+
+    const fullSvc = $("full-services-list");
+    fullSvc.innerHTML = "";
+    state.services.forEach((s) => fullSvc.appendChild(createServiceRow(s)));
+
+    // Scripts
+    const scriptsWrap = $("scripts-list");
+    if (scriptsWrap.childElementCount === 0) {
+      state.custom_scripts.forEach((sc) => {
+        const row = document.createElement("div");
+        row.className = "script-row";
+        row.innerHTML = `
+          <div class="service-meta">
+            <span class="mono-val">${sc.name}</span>
+            <span class="mono-label muted">${sc.subtitle}</span>
+          </div>
+          <button type="button" class="pill-btn-secondary">RUN</button>
+        `;
+        row.querySelector("button").addEventListener("click", () => runScript(sc));
+        scriptsWrap.appendChild(row);
+      });
+    }
+
+    // Media & Audio
+    $("media-source").textContent = state.media.source;
+    $("media-state").textContent = state.media.state;
+    $("media-title").textContent = state.media.title;
+    $("media-artist").textContent = state.media.artist;
+    $("media-play-btn").textContent = state.media.state === "PLAYING" ? "PAUSE" : "PLAY";
+    renderSegmentedBar($("media-progress"), state.media.position_pct, 32, "neutral");
+
+    const volEl = $("vol-val");
+    volEl.textContent = state.audio.muted ? "MUTE" : `${state.audio.volume}%`;
+    volEl.classList.toggle("val-hot", state.audio.muted);
+
+    // System Specs
+    const specs = [
+      ["DEVICE", state.device?.model || "RASPBERRY PI 3B+"],
+      ["OPERATING SYSTEM", state.device?.os || "ALPINE LINUX AARCH64"],
+      ["PROCESSOR", `BCM2837B0 // ${state.cpu.cores}X CORTEX-A53 @ ${state.cpu.freq_ghz} GHZ`],
+      ["MEMORY", `${state.memory.total_mb} MB LPDDR2 + ZRAM`],
+      ["GRAPHICS", "VIDEOCORE IV // VC4-KMS-V3D (WAYLAND)"],
+      ["LIVE MIRROR", `SSE // ${state.ui?.synced_displays || 1} DISPLAY(S) SYNCED`],
+      ["TTS ENGINE", state.ui?.tts_engine || "PIPER / ESPEAK-NG"],
+      ["NETWORK ADDRESS", `${state.network.ip} (${state.network.link})`],
+    ];
+    $("system-specs").innerHTML = specs
+      .map(
+        ([k, v]) =>
+          `<div class="stat-row"><span class="mono-label muted">${k}</span><span class="mono-val">${v}</span></div>`
+      )
+      .join("");
+
+    if (state.ota) renderOTA(state.ota);
+  }
+
+  function renderOTA(ota) {
+    const repoInput = $("ota-repo");
+    const branchInput = $("ota-branch");
+    if (document.activeElement !== repoInput && ota.repo && !repoInput.value) {
+      repoInput.value = ota.repo;
+    }
+    if (document.activeElement !== branchInput && ota.branch) {
+      branchInput.value = ota.branch;
+    }
+
+    const badge = $("ota-badge");
+    badge.classList.remove("val-good", "val-warn", "val-hot");
+    if (ota.update_available) {
+      badge.textContent = "[UPDATE READY]";
+      badge.classList.add("val-warn");
+    } else if (ota.repo) {
+      badge.textContent = "[UP TO DATE]";
+      badge.classList.add("val-good");
+    } else {
+      badge.textContent = "[UNCONFIGURED]";
+    }
+
+    $("ota-current-ver").textContent = `ACTIVE: ${ota.current || "---"}`;
+
+    const meta = [
+      ["CURRENT RELEASE", ota.current || "---"],
+      ["REMOTE COMMIT", ota.remote ? `${ota.remote} (${ota.remote_message || "GITHUB"})` : "NOT CHECKED"],
+      ["AUTH MODE", ota.has_token ? "PRIVATE PAT CONFIGURED" : "PUBLIC HTTPS"],
+      ["WATCHDOG", "AUTO-ROLLBACK ARMED"],
+    ];
+    $("ota-meta-rows").innerHTML = meta
+      .map(
+        ([k, v]) =>
+          `<div class="stat-row"><span class="mono-label muted">${k}</span><span class="mono-val">${v}</span></div>`
+      )
+      .join("");
+
+    const snapWrap = $("ota-snapshots");
+    snapWrap.innerHTML = "";
+    (ota.snapshots || []).forEach((snap) => {
+      const row = document.createElement("div");
+      row.className = "snapshot-row";
+      row.innerHTML = `
+        <div class="service-meta">
+          <span class="mono-val">${snap.id}</span>
+          <span class="mono-label ${snap.active ? "val-good" : "muted"}">${snap.active ? "ACTIVE SLOT" : "RECOVERY SNAPSHOT"}</span>
+        </div>
+        ${
+          snap.active
+            ? '<span class="mono-label val-good">[LIVE]</span>'
+            : '<button type="button" class="ghost-link">RESTORE →</button>'
+        }
+      `;
+      const btn = row.querySelector("button");
+      if (btn) {
+        btn.addEventListener("click", () => triggerRollback(snap.id));
+      }
+      snapWrap.appendChild(row);
+    });
+  }
+
+  async function saveOtaConfig(e) {
+    e.preventDefault();
+    setStatus("SAVING OTA CONFIG...");
+    const payload = {
+      repo: $("ota-repo").value,
+      branch: $("ota-branch").value || "main",
+      token: $("ota-token").value,
+      auto_reboot: true,
+    };
+    try {
+      const res = await postJson("/api/ota/config", payload);
+      $("ota-token").value = "";
+      setStatus(res.ok ? "OTA CONFIG SAVED" : `ERROR: ${res.error}`, res.ok ? "ok" : "alert");
+      await refresh();
+    } catch (_) {
+      setStatus("ERROR: OTA SAVE FAIL", "alert");
+    }
+  }
+
+  async function checkOta() {
+    setStatus("CHECKING GITHUB...");
+    try {
+      const res = await postJson("/api/ota/check", {});
+      setStatus(
+        res.ok ? (res.update_available ? "UPDATE AVAILABLE" : "UP TO DATE") : `ERROR: ${res.error}`,
+        res.ok ? "ok" : "alert"
+      );
+      await refresh();
+    } catch (_) {
+      setStatus("ERROR: GITHUB CHECK FAIL", "alert");
+    }
+  }
+
+  async function runOtaUpdate() {
+    setStatus("UPDATING + FAST REBOOT...");
+    try {
+      const res = await postJson("/api/ota/update", {});
+      setStatus(
+        res.ok ? `UPDATED // ${res.updated_to}` : `ERROR: ${res.error}`,
+        res.ok ? "ok" : "alert"
+      );
+      await refresh();
+    } catch (_) {
+      setStatus("ERROR: OTA UPDATE FAIL", "alert");
+    }
+  }
+
+  async function triggerRollback(targetId = null) {
+    setStatus("EXECUTING ROLLBACK...");
+    try {
+      const res = await postJson("/api/ota/rollback", targetId ? { id: targetId } : {});
+      setStatus(
+        res.ok ? `RECOVERED // ${res.rolled_back_to}` : `ERROR: ${res.error}`,
+        res.ok ? "ok" : "alert"
+      );
+      await refresh();
+    } catch (_) {
+      setStatus("ERROR: ROLLBACK FAIL", "alert");
+    }
+  }
+
+  function renderAllApps(apps) {
+    const grid = $("all-apps-grid");
+    grid.innerHTML = "";
+    const filtered = apps.filter((a) => {
+      if (currentAppCategory === "ALL") return true;
+      if (currentAppCategory === "SERVER") return a.category === "SERVER" || a.category === "DOMOTICS";
+      return a.category === currentAppCategory;
+    });
+    filtered.forEach((app) => grid.appendChild(createAppCard(app)));
+  }
+
+  async function refresh() {
+    try {
+      const res = await fetch("/api/state", { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP error");
+      const data = await res.json();
+      render(data);
+    } catch (_) {
+      setStatus("LINK LOST // RETRYING", "alert");
+    }
+  }
+
+  /* Power Modal */
+  function openPowerModal(action) {
+    pendingPowerAction = action;
+    $("modal-title").textContent = `CONFIRM ${action.toUpperCase()}`;
+    $("modal-desc").textContent =
+      action === "reboot"
+        ? "REBOOT RASPBERRY PI 3B+ NOW? ALL PERSISTENT EXT4 DATA WILL BE SYNCED SAFELY."
+        : "POWER OFF RASPBERRY PI 3B+ SAFELY NOW?";
+    $("power-modal").hidden = false;
+  }
+
+  function closePowerModal() {
+    pendingPowerAction = null;
+    $("power-modal").hidden = true;
+  }
+
+  /* Event Bindings */
+  function init() {
+    const savedTheme = (() => {
+      try {
+        return localStorage.getItem("dotcore-theme");
+      } catch (_) {
+        return null;
+      }
+    })();
+    applyThemeLocal(savedTheme || "dark");
+
+    $("theme-toggle").addEventListener("click", toggleTheme);
+
+    $("sync-toggle").addEventListener("click", () => {
+      mirrorSync = !mirrorSync;
+      pushUiPatch({ mirror_sync: mirrorSync });
+      setStatus(mirrorSync ? "MIRROR SYNC ON" : "MIRROR SYNC OFF");
+    });
+
+    $("tts-toggle").addEventListener("click", () => {
+      ttsEnabled = !ttsEnabled;
+      pushUiPatch({ tts_enabled: ttsEnabled });
+      setStatus(ttsEnabled ? "TTS ENABLED" : "TTS MUTED");
+    });
+
+    $("tts-status-btn").addEventListener("click", () => sendCommand("estado"));
+    $("mic-btn").addEventListener("click", startVoiceInput);
+
+    $("command-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const input = $("command-input");
+      sendCommand(input.value);
+      input.value = "";
+    });
+
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      btn.addEventListener("click", () => setView(btn.dataset.view));
+    });
+
+    document.querySelectorAll("[data-jump]").forEach((btn) => {
+      btn.addEventListener("click", () => setView(btn.dataset.jump));
+    });
+
+    document.querySelectorAll("#app-filter .seg-opt").forEach((btn) => {
+      btn.addEventListener("click", () => setCategory(btn.dataset.cat));
+    });
+
+    document.querySelectorAll("[data-media]").forEach((btn) => {
+      btn.addEventListener("click", () => triggerMedia(btn.dataset.media));
+    });
+
+    $("vol-down").addEventListener("click", () => {
+      const cur = lastState?.audio?.volume ?? 50;
+      adjustAudio({ volume: Math.max(0, cur - 5), muted: false });
+    });
+
+    $("vol-up").addEventListener("click", () => {
+      const cur = lastState?.audio?.volume ?? 50;
+      adjustAudio({ volume: Math.min(100, cur + 5), muted: false });
+    });
+
+    $("vol-mute").addEventListener("click", () => {
+      const muted = !(lastState?.audio?.muted ?? false);
+      adjustAudio({ muted });
+    });
+
+    $("btn-reboot").addEventListener("click", () => openPowerModal("reboot"));
+    $("btn-poweroff").addEventListener("click", () => openPowerModal("poweroff"));
+    $("ota-config-form").addEventListener("submit", saveOtaConfig);
+    $("ota-check-btn").addEventListener("click", checkOta);
+    $("ota-update-btn").addEventListener("click", runOtaUpdate);
+    $("ota-rollback-btn").addEventListener("click", () => triggerRollback(null));
+    $("modal-close").addEventListener("click", closePowerModal);
+    $("modal-cancel").addEventListener("click", closePowerModal);
+    $("modal-confirm").addEventListener("click", async () => {
+      const act = pendingPowerAction;
+      closePowerModal();
+      if (!act) return;
+      const res = await postJson("/api/power", { action: act });
+      setStatus(res.message || act, "alert");
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+      if (e.key === "1") setView("overview");
+      if (e.key === "2") setView("apps");
+      if (e.key === "3") setView("services");
+      if (e.key === "4") setView("system");
+      if (e.key.toLowerCase() === "t") toggleTheme();
+      if (e.key === "Escape") closePowerModal();
+    });
+
+    connectSSE();
+    refresh();
+    setInterval(refresh, 2000);
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

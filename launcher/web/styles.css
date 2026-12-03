@@ -1,0 +1,1143 @@
+/* ==========================================================================
+   DotCore OS Industrial Bento Launcher — Alpine Linux (Raspberry Pi 3B+)
+   Strictly adheres to DotCore Industrial Design System v3.0.0:
+   - Zero shadows, zero gradients, zero blur, zero spring/bounce animations
+   - OLED Black (#000000) Dark Mode & Warm Off-White (#F5F5F5) Light Mode
+   - Font budget: Doto (hero only), Space Grotesk (UI), Space Mono (data/caps)
+   ========================================================================== */
+
+:root {
+  /* Fonts */
+  --font-display: "Doto", "Space Mono", monospace;
+  --font-ui: "Space Grotesk", "DM Sans", system-ui, sans-serif;
+  --font-mono: "Space Mono", "JetBrains Mono", monospace;
+
+  /* Spacing (8px base) */
+  --space-2xs: 2px;
+  --space-xs: 4px;
+  --space-sm: 8px;
+  --space-md: 16px;
+  --space-lg: 24px;
+  --space-xl: 32px;
+  --space-2xl: 48px;
+
+  /* Universal Accent & Status */
+  --accent: #D71921;
+  --accent-subtle: rgba(215, 25, 33, 0.15);
+  --success: #4A9E5C;
+  --warning: #D4A843;
+
+  /* Motion — Unified DotCore OS + Wayland GPU-Composited Language
+     Strict ease-out (zero bounce/spring), opacity & transform only for 60 FPS on VideoCore IV */
+  --ease-out: cubic-bezier(0.25, 0.1, 0.25, 1);
+  --dur-micro: 160ms;
+  --dur-trans: 240ms;
+  --dur-choreo: 320ms;
+}
+
+/* Reduced Motion Mode (user toggle or OS preference) */
+[data-motion="reduced"] *,
+[data-motion="reduced"] *::before,
+[data-motion="reduced"] *::after {
+  animation-duration: 1ms !important;
+  transition-duration: 1ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+  }
+}
+
+@keyframes viewEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes tileReveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes signalPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.28; }
+}
+
+/* Dark Mode — Instrument Panel in a Dark Room */
+[data-theme="dark"] {
+  --black: #000000;
+  --surface: #111111;
+  --surface-raised: #1A1A1A;
+  --border: #222222;
+  --border-visible: #333333;
+  --text-disabled: #666666;
+  --text-secondary: #999999;
+  --text-primary: #E8E8E8;
+  --text-display: #FFFFFF;
+  --interactive: #5B9BF6;
+  --seg-empty: #222222;
+}
+
+/* Light Mode — Printed Technical Manual */
+[data-theme="light"] {
+  --black: #F5F5F5;
+  --surface: #FFFFFF;
+  --surface-raised: #F0F0F0;
+  --border: #E8E8E8;
+  --border-visible: #CCCCCC;
+  --text-disabled: #999999;
+  --text-secondary: #666666;
+  --text-primary: #1A1A1A;
+  --text-display: #000000;
+  --interactive: #007AFF;
+  --seg-empty: #E0E0E0;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  height: 100%;
+  background: var(--black);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 16px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  transition: background var(--dur-trans) var(--ease-out),
+    color var(--dur-trans) var(--ease-out);
+}
+
+button {
+  font-family: inherit;
+  color: inherit;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+
+button:focus-visible {
+  outline: 1px solid var(--text-display);
+  outline-offset: 2px;
+}
+
+/* Dot-matrix subtle motif */
+.dot-grid-subtle {
+  background-image: radial-gradient(circle, var(--border-visible) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+/* Shell Layout */
+.shell {
+  min-height: 100vh;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: var(--space-md) var(--space-lg) var(--space-xl);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-lg);
+}
+
+/* Typography Helpers */
+.mono-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.2;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.mono-label.muted {
+  color: var(--text-disabled);
+}
+
+.mono-val {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.unit {
+  margin-left: var(--space-xs);
+  vertical-align: super;
+}
+
+.display-title {
+  font-family: var(--font-ui);
+  font-weight: 400;
+  font-size: 36px;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  color: var(--text-display);
+  margin-top: var(--space-xs);
+}
+
+/* Top Instrument Bar */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-md);
+  padding-bottom: var(--space-md);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.topbar-left,
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.signal-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  display: inline-block;
+  transition: opacity var(--dur-micro) var(--ease-out);
+}
+
+.signal-dot.is-pulsing {
+  animation: signalPulse 600ms var(--ease-out) infinite;
+}
+
+.signal-dot.is-tx {
+  opacity: 0.3;
+}
+
+.device-tag {
+  color: var(--text-display);
+}
+
+.divider-slash {
+  color: var(--text-disabled);
+}
+
+/* Bracket Navigation */
+.bracket-nav {
+  display: flex;
+  align-items: center;
+  gap: var(--space-lg);
+}
+
+.nav-item {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-disabled);
+  min-height: 44px;
+  padding: 0 var(--space-xs);
+  transition: color var(--dur-micro) var(--ease-out);
+}
+
+.nav-item:hover {
+  color: var(--text-primary);
+}
+
+.nav-item.is-active {
+  color: var(--text-display);
+}
+
+.inline-status {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  margin-right: var(--space-sm);
+}
+
+.inline-status.is-alert {
+  color: var(--accent);
+}
+
+.inline-status.is-ok {
+  color: var(--success);
+}
+
+/* Live Mirror Sync Chip */
+.sync-chip {
+  border: 1px solid var(--border-visible);
+  border-radius: 999px;
+  padding: 6px 12px;
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  transition: border-color var(--dur-micro) var(--ease-out);
+}
+
+.sync-chip.is-synced {
+  border-color: var(--text-display);
+}
+
+.sync-chip.is-synced .mono-label {
+  color: var(--text-display);
+}
+
+/* Voice / TTS Command Bar (Underline Input Spec) */
+.command-bar {
+  width: 100%;
+}
+
+.command-form {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+}
+
+.cmd-prefix {
+  white-space: nowrap;
+}
+
+.command-input {
+  flex: 1;
+  min-width: 220px;
+  height: 44px;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border-visible);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--text-primary);
+  letter-spacing: 0.04em;
+  outline: none;
+  transition: border-color var(--dur-micro) var(--ease-out);
+}
+
+.command-input::placeholder {
+  color: var(--text-disabled);
+}
+
+.command-input:focus {
+  border-bottom-color: var(--text-display);
+}
+
+.cmd-btn {
+  padding: 10px 18px;
+}
+
+.icon-btn.is-listening {
+  border-color: var(--accent);
+}
+
+.icon-btn.is-listening svg {
+  stroke: var(--accent);
+}
+
+/* Mechanical Theme Toggle */
+.theme-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+  min-height: 44px;
+  padding: 0 var(--space-xs);
+}
+
+.switch-track {
+  width: 44px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid var(--border-visible);
+  background: var(--surface);
+  position: relative;
+  display: inline-block;
+  transition: background var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out);
+}
+
+.switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--text-disabled);
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  transition: transform var(--dur-micro) var(--ease-out),
+    background var(--dur-micro) var(--ease-out);
+}
+
+.is-on .switch-track,
+[data-theme="light"] .theme-switch .switch-track {
+  background: var(--text-display);
+  border-color: var(--text-display);
+}
+
+.is-on .switch-thumb,
+[data-theme="light"] .theme-switch .switch-thumb {
+  background: var(--black);
+  transform: translateX(20px);
+}
+
+/* Views — GPU-composited staggered mechanical entrance */
+.view {
+  display: none;
+  flex: 1;
+}
+
+.view.is-active {
+  display: block;
+  animation: viewEnter var(--dur-trans) var(--ease-out) both;
+}
+
+.view.is-active .bento-tile {
+  will-change: opacity, transform;
+  animation: tileReveal var(--dur-choreo) var(--ease-out) both;
+}
+
+.view.is-active .bento-tile:nth-child(2) { animation-delay: 25ms; }
+.view.is-active .bento-tile:nth-child(3) { animation-delay: 50ms; }
+.view.is-active .bento-tile:nth-child(4) { animation-delay: 75ms; }
+.view.is-active .bento-tile:nth-child(5) { animation-delay: 100ms; }
+.view.is-active .bento-tile:nth-child(6) { animation-delay: 125ms; }
+.view.is-active .bento-tile:nth-child(7) { animation-delay: 150ms; }
+
+/* Launch Handoff Curtain (Bridges Web Bento <-> Native Wayland Window) */
+.launch-curtain {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.88);
+  display: grid;
+  place-items: center;
+  padding: var(--space-lg);
+  z-index: 120;
+  animation: viewEnter var(--dur-micro) var(--ease-out) both;
+}
+
+[data-theme="light"] .launch-curtain {
+  background: rgba(245, 245, 245, 0.92);
+}
+
+.launch-curtain[hidden] {
+  display: none;
+}
+
+.launch-panel {
+  width: 100%;
+  max-width: 420px;
+  background: var(--surface);
+  border: 1px solid var(--border-visible);
+  border-radius: 16px;
+  padding: var(--space-lg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+}
+
+.launch-name {
+  font-family: var(--font-display);
+  font-size: 40px;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  color: var(--text-display);
+}
+
+/* ==========================================================================
+   BENTO GRID (Asymmetric 12-Column Technical Composition)
+   ========================================================================== */
+.bento-grid {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  gap: var(--space-md);
+}
+
+.bento-tile {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: var(--space-lg);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--space-md);
+  transition: border-color var(--dur-micro) var(--ease-out);
+}
+
+.bento-tile:hover {
+  border-color: var(--border-visible);
+}
+
+/* Hero floats cleanly on background — never heavily boxed */
+.tile-hero {
+  grid-column: span 5;
+  background: var(--black);
+  border: 1px solid var(--border);
+  min-height: 224px;
+}
+
+.tile-thermal {
+  grid-column: span 3;
+  align-items: stretch;
+}
+
+.tile-cpu {
+  grid-column: span 4;
+}
+
+.tile-apps {
+  grid-column: span 5;
+}
+
+.tile-memory {
+  grid-column: span 4;
+}
+
+.tile-services {
+  grid-column: span 3;
+}
+
+.tile-media {
+  grid-column: span 12;
+  display: grid;
+  grid-template-columns: 1.4fr 1.2fr 1.4fr;
+  align-items: center;
+  gap: var(--space-lg);
+  padding: var(--space-md) var(--space-lg);
+}
+
+.tile-header,
+.tile-footer,
+.sub-metric-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+
+/* Hero Clock (Single Doto Hero Moment) */
+.hero-clock-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-sm);
+  margin: var(--space-sm) 0;
+}
+
+.hero-clock {
+  font-family: var(--font-display);
+  font-size: 72px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  color: var(--text-display);
+}
+
+.hero-seconds {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  color: var(--text-secondary);
+}
+
+.hero-meta-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: var(--space-md);
+  padding-top: var(--space-md);
+  border-top: 1px solid var(--border);
+}
+
+.meta-pair {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+/* Circular Thermal Gauge (The ONE Circular Widget) */
+.gauge-wrap {
+  position: relative;
+  width: 148px;
+  height: 148px;
+  margin: 0 auto;
+  display: grid;
+  place-items: center;
+}
+
+.thermal-gauge {
+  width: 148px;
+  height: 148px;
+  transform: rotate(-90deg);
+}
+
+.gauge-ticks {
+  fill: none;
+  stroke: var(--border-visible);
+  stroke-width: 1.5;
+  stroke-dasharray: 1 9.68;
+}
+
+.gauge-track {
+  fill: none;
+  stroke: var(--border);
+  stroke-width: 5;
+}
+
+.gauge-fill {
+  fill: none;
+  stroke: var(--text-display);
+  stroke-width: 5;
+  stroke-linecap: butt;
+  stroke-dasharray: 351.86;
+  stroke-dashoffset: 351.86;
+  transition: stroke-dashoffset var(--dur-trans) var(--ease-out),
+    stroke var(--dur-trans) var(--ease-out);
+}
+
+.gauge-readout {
+  position: absolute;
+  display: flex;
+  align-items: baseline;
+}
+
+.gauge-number {
+  font-family: var(--font-mono);
+  font-size: 28px;
+  color: var(--text-display);
+}
+
+/* CPU Sparkline */
+.metric-inline {
+  display: flex;
+  align-items: baseline;
+}
+
+.metric-big {
+  font-family: var(--font-mono);
+  font-size: 32px;
+  line-height: 1;
+  color: var(--text-display);
+}
+
+.sparkline-box {
+  width: 100%;
+  height: 92px;
+  display: flex;
+  align-items: center;
+}
+
+.sparkline-svg {
+  width: 100%;
+  height: 76px;
+}
+
+.spark-grid {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.spark-avg {
+  stroke: var(--text-secondary);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+}
+
+.spark-line {
+  fill: none;
+  stroke: var(--text-display);
+  stroke-width: 1.75;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+/* Segmented Progress Bars (Discrete Square-Ended Blocks) */
+.seg-bar {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+}
+
+.seg-bar-hero {
+  grid-template-columns: repeat(24, 1fr);
+  height: 18px;
+}
+
+.seg-bar-std {
+  grid-template-columns: repeat(24, 1fr);
+  height: 10px;
+}
+
+.seg-bar-compact {
+  grid-template-columns: repeat(32, 1fr);
+  height: 5px;
+}
+
+.seg-block {
+  background: var(--seg-empty);
+  border-radius: 0;
+  transition: background var(--dur-micro) var(--ease-out);
+}
+
+.seg-block.is-filled {
+  background: var(--text-display);
+}
+
+.seg-block.is-good {
+  background: var(--success);
+}
+
+.seg-block.is-warn {
+  background: var(--warning);
+}
+
+.seg-block.is-hot {
+  background: var(--accent);
+}
+
+.thin-divider {
+  height: 1px;
+  background: var(--border);
+  width: 100%;
+}
+
+/* App Bento Grid */
+.app-bento-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: var(--space-sm);
+}
+
+.app-card {
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: var(--space-md);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--space-md);
+  min-height: 98px;
+  transition: border-color var(--dur-micro) var(--ease-out),
+    background var(--dur-micro) var(--ease-out);
+}
+
+.app-card:hover {
+  border-color: var(--text-display);
+}
+
+.app-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.app-icon {
+  width: 22px;
+  height: 22px;
+  stroke: var(--text-primary);
+  stroke-width: 1.5;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.app-title {
+  font-family: var(--font-ui);
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--text-display);
+}
+
+/* Service Mechanical Rows */
+.service-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.service-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  gap: var(--space-sm);
+}
+
+.service-row:last-child {
+  border-bottom: none;
+}
+
+.service-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.service-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding-left: var(--space-sm);
+}
+
+/* Media Deck */
+.tile-media .tile-header {
+  grid-column: 1;
+}
+
+.media-track {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.media-title {
+  font-family: var(--font-ui);
+  font-size: 18px;
+  font-weight: 400;
+  color: var(--text-display);
+}
+
+.media-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-lg);
+  flex-wrap: wrap;
+}
+
+.media-transport,
+.volume-deck {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.icon-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  border: 1px solid var(--border-visible);
+  display: grid;
+  place-items: center;
+  transition: border-color var(--dur-micro) var(--ease-out);
+}
+
+.icon-btn:hover {
+  border-color: var(--text-display);
+}
+
+.icon-btn svg {
+  width: 18px;
+  height: 18px;
+  stroke: var(--text-primary);
+  stroke-width: 1.5;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.vol-readout-btn {
+  min-height: 44px;
+  padding: 0 var(--space-sm);
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-xs);
+}
+
+/* Buttons (Exact DotCore Industrial Component Spec) */
+.pill-btn-primary,
+.pill-btn-secondary,
+.pill-btn-destructive {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 12px 24px;
+  min-height: 44px;
+  border-radius: 999px;
+  transition: opacity var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out);
+}
+
+.pill-btn-primary {
+  background: var(--text-display);
+  color: var(--black);
+}
+
+.pill-btn-primary:hover {
+  opacity: 0.85;
+}
+
+.pill-btn-secondary {
+  border: 1px solid var(--border-visible);
+  color: var(--text-primary);
+}
+
+.pill-btn-secondary:hover {
+  border-color: var(--text-display);
+}
+
+.pill-btn-destructive {
+  border: 1px solid var(--accent);
+  color: var(--accent);
+}
+
+.pill-btn-destructive:hover {
+  background: var(--accent-subtle);
+}
+
+.ghost-link {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  min-height: 32px;
+  transition: color var(--dur-micro) var(--ease-out);
+}
+
+.ghost-link:hover {
+  color: var(--text-display);
+}
+
+/* Secondary Views */
+.section-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-md);
+  margin-bottom: var(--space-lg);
+  flex-wrap: wrap;
+}
+
+.segmented-control {
+  display: inline-flex;
+  border: 1px solid var(--border-visible);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.seg-opt {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  padding: 0 var(--space-md);
+  height: 40px;
+  transition: background var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out);
+}
+
+.seg-opt.is-active {
+  background: var(--text-display);
+  color: var(--black);
+}
+
+.full-apps-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: var(--space-md);
+}
+
+.full-apps-grid .app-card {
+  min-height: 148px;
+  background: var(--surface);
+}
+
+.two-col-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: var(--space-md);
+}
+
+.scripts-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.script-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-md);
+  padding: var(--space-md) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.script-row:last-child {
+  border-bottom: none;
+}
+
+.stat-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.stat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.stat-row:last-child {
+  border-bottom: none;
+}
+
+.power-actions {
+  display: flex;
+  gap: var(--space-sm);
+}
+
+/* OTA Updates & Recovery Section */
+.ota-section {
+  margin-top: var(--space-md);
+}
+
+.ota-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+}
+
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  flex: 1;
+}
+
+.field-row {
+  display: flex;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+}
+
+.ota-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+  margin-top: var(--space-xs);
+}
+
+.snapshot-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.snapshot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  gap: var(--space-sm);
+}
+
+.snapshot-row:last-child {
+  border-bottom: none;
+}
+
+/* Status value colors (applied strictly to values, never backgrounds) */
+.val-good {
+  color: var(--success) !important;
+}
+
+.val-warn {
+  color: var(--warning) !important;
+}
+
+.val-hot {
+  color: var(--accent) !important;
+}
+
+/* Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.8);
+  display: grid;
+  place-items: center;
+  padding: var(--space-md);
+  z-index: 100;
+}
+
+.modal-backdrop[hidden] {
+  display: none;
+}
+
+.modal-dialog {
+  width: 100%;
+  max-width: 440px;
+  background: var(--surface);
+  border: 1px solid var(--border-visible);
+  border-radius: 16px;
+  padding: var(--space-lg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-lg);
+}
+
+.modal-head,
+.modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+
+.modal-foot {
+  justify-content: flex-end;
+}
+
+.modal-body {
+  font-family: var(--font-ui);
+  font-size: 16px;
+  color: var(--text-primary);
+}
+
+/* Responsive (720p HDMI + Mobile Remote Control) */
+@media (max-width: 1100px) {
+  .tile-hero { grid-column: span 7; }
+  .tile-thermal { grid-column: span 5; }
+  .tile-cpu { grid-column: span 6; }
+  .tile-memory { grid-column: span 6; }
+  .tile-apps { grid-column: span 7; }
+  .tile-services { grid-column: span 5; }
+  .tile-media { grid-template-columns: 1fr; }
+  .full-apps-grid { grid-template-columns: repeat(2, 1fr); }
+}
+
+@media (max-width: 720px) {
+  .shell { padding: var(--space-md); }
+  .tile-hero,
+  .tile-thermal,
+  .tile-cpu,
+  .tile-memory,
+  .tile-apps,
+  .tile-services,
+  .tile-media { grid-column: span 12; }
+  .two-col-grid,
+  .full-apps-grid { grid-template-columns: 1fr; }
+  .hero-clock { font-size: 56px; }
+  .bracket-nav { gap: var(--space-sm); width: 100%; justify-content: space-between; }
+}
