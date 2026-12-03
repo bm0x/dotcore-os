@@ -29,10 +29,17 @@ apk add \
   ca-certificates \
   curl \
   chrony \
+  chrony-openrc \
   openssh \
   zram-init \
+  dbus \
+  dbus-openrc \
   seatd \
+  seatd-openrc \
   eudev \
+  eudev-openrc \
+  udev-init-scripts \
+  udev-init-scripts-openrc \
   labwc \
   mesa-dri-gallium \
   mesa-gles \
@@ -48,7 +55,9 @@ apk add \
   espeak-ng \
   wireless-tools \
   wpa_supplicant \
-  dhcpcd
+  wpa_supplicant-openrc \
+  dhcpcd \
+  dhcpcd-openrc
 
 echo "[3/6] Installing optional desktop, audio, AirPlay, RetroArch & server apps..."
 for pkg in \

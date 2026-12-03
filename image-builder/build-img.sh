@@ -203,7 +203,7 @@ cat > /etc/mkinitfs/mkinitfs.conf <<'MKINIT'
 features="base mmc ext4 usb network"
 MKINIT
 
-# Core persistent Alpine OS + RPi 3B+ kernel, Wi-Fi/BT firmware, resize tools & keymaps
+# Core persistent Alpine OS + RPi 3B+ kernel, Wi-Fi/BT firmware, resize tools & OpenRC units
 apk add --no-cache \
   alpine-base \
   openrc \
@@ -218,15 +218,21 @@ apk add --no-cache \
   util-linux \
   kbd-bkeymaps \
   dhcpcd \
+  dhcpcd-openrc \
   wpa_supplicant \
+  wpa_supplicant-openrc \
   wireless-tools \
   chrony \
+  chrony-openrc \
   sudo \
   ca-certificates \
   curl \
   openssh \
   zram-init \
-  avahi
+  dbus \
+  dbus-openrc \
+  avahi \
+  avahi-openrc
 
 # CRITICAL: pass explicit guest kernel version from /lib/modules (NOT host uname -r!)
 KVER=$(ls -1 /lib/modules | head -n1)
@@ -240,7 +246,11 @@ mkinitfs -o /boot/initramfs-rpi "$KVER"
 # Core Wayland + VideoCore IV KMS + WebKitGTK 4.1 native shell + DotCore Bento + TTS
 apk add --no-cache \
   seatd \
+  seatd-openrc \
   eudev \
+  eudev-openrc \
+  udev-init-scripts \
+  udev-init-scripts-openrc \
   labwc \
   mesa-dri-gallium \
   mesa-gles \
@@ -386,7 +396,7 @@ done
 for svc in modules sysctl hostname bootmisc syslog networking dhcpcd zram-init; do
   rc-update add "$svc" boot 2>/dev/null || true
 done
-for svc in sshd chronyd avahi-daemon seatd docker shairport-sync dotcore-launcher dotcore-healthcheck; do
+for svc in dbus sshd chronyd avahi-daemon seatd docker shairport-sync dotcore-launcher dotcore-healthcheck; do
   rc-update add "$svc" default 2>/dev/null || true
 done
 rc-update add mount-ro killprocs savecache shutdown 2>/dev/null || true

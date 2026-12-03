@@ -26,7 +26,8 @@ cp -r ./launcher "${INITIAL_DIR}/"
 if [ -d ./ota ]; then
   cp -r ./ota "${INITIAL_DIR}/"
 fi
-ln -sfn "${INITIAL_DIR}" "${CURRENT_LINK}"
+# Relative symlink inside /opt so it resolves both live at /opt and on external mounts
+ln -sfn "dotcore-releases/initial" "${CURRENT_LINK}"
 chown -R "${LAUNCHER_USER}:${LAUNCHER_USER}" "${RELEASES_DIR}"
 
 if [ -f ./ota/dotcore-ota.sh ]; then
@@ -163,6 +164,7 @@ chmod +x /etc/init.d/dotcore-healthcheck
 
 echo "[4/6] Enabling core Alpine services (seatd, zram, docker, avahi, launcher, ota watchdog)..."
 rc-update add udev sysinit || true
+rc-update add dbus default || true
 rc-update add seatd default || true
 rc-update add zram-init boot || true
 rc-update add avahi-daemon default || true

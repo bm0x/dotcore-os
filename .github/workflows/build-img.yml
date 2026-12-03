@@ -214,6 +214,7 @@ jobs:
         id: package
         run: |
           set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" dist
           RAW_IMG="dist/dotcore-os-rpi3bplus.img"
           XZ_IMG="dist/dotcore-os-rpi3bplus.img.xz"
 
@@ -229,19 +230,20 @@ jobs:
           (cd dist && sha256sum dotcore-os-rpi3bplus.img.xz > dotcore-os-rpi3bplus.img.xz.sha256)
 
           # Generate Raspberry Pi Imager custom repository manifest
-          python3 - <<PY
-          import json, pathlib, time
+          RAW_BYTES="${RAW_BYTES}" RAW_SHA256="${RAW_SHA256}" XZ_BYTES="${XZ_BYTES}" XZ_SHA256="${XZ_SHA256}" python3 - <<'PY'
+          import json, os, pathlib, time
+          repo = os.environ.get("GITHUB_REPOSITORY", "bm0x/dotcore-os")
           manifest = {
             "os_list": [
               {
                 "name": "DotCore OS (Raspberry Pi 3B+ 64-bit)",
                 "description": "Persistent ext4 Alpine Linux + Wayland GLES2 + DotCore Bento Launcher + Live SSE Mirror + Offline TTS + Atomic OTA",
-                "url": "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/dotcore-os-rpi3bplus.img.xz",
+                "url": f"https://github.com/{repo}/releases/latest/download/dotcore-os-rpi3bplus.img.xz",
                 "release_date": time.strftime("%Y-%m-%d"),
-                "extract_size": int("${RAW_BYTES}"),
-                "extract_sha256": "${RAW_SHA256}",
-                "image_download_size": int("${XZ_BYTES}"),
-                "image_download_sha256": "${XZ_SHA256}",
+                "extract_size": int(os.environ["RAW_BYTES"]),
+                "extract_sha256": os.environ["RAW_SHA256"],
+                "image_download_size": int(os.environ["XZ_BYTES"]),
+                "image_download_sha256": os.environ["XZ_SHA256"],
                 "devices": ["pi3-64bit"]
               }
             ]

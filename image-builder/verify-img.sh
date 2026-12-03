@@ -120,8 +120,14 @@ do
   fi
 done
 
-python3 -m py_compile "${VERIFY_MNT}/opt/dotcore-current/launcher/server.py"
-python3 -m py_compile "${VERIFY_MNT}/opt/dotcore-current/launcher/kiosk-view.py"
+# Compile in-memory (avoids writing __pycache__/*.pyc onto the read-only mount!)
+python3 - "${VERIFY_MNT}/opt/dotcore-current/launcher/server.py" \
+          "${VERIFY_MNT}/opt/dotcore-current/launcher/kiosk-view.py" <<'PY'
+import pathlib, sys
+for f in sys.argv[1:]:
+    src = pathlib.Path(f).read_text(encoding="utf-8")
+    compile(src, f, "exec")
+PY
 
 echo "[VERIFY 8/8] Verifying OpenRC boot & default runlevel symlinks..."
 for rl in \

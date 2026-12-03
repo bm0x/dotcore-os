@@ -172,8 +172,8 @@ cmd_update() {
   echo "$CUR" > "$PREV_FILE"
   echo "$TARGET_SHA" > "$PENDING_FLAG"
 
-  # Atomic symlink swap
-  ln -sfn "$NEW_DIR" "${CURRENT_LINK}.tmp"
+  # Atomic relative symlink swap inside /opt
+  ln -sfn "dotcore-releases/${TARGET_SHA}" "${CURRENT_LINK}.tmp"
   mv -Tf "${CURRENT_LINK}.tmp" "$CURRENT_LINK"
   sync
 
@@ -222,7 +222,7 @@ PY
   fi
 
   CUR=$(current_release_id)
-  ln -sfn "${RELEASES_DIR}/${TARGET}" "${CURRENT_LINK}.tmp"
+  ln -sfn "dotcore-releases/${TARGET}" "${CURRENT_LINK}.tmp"
   mv -Tf "${CURRENT_LINK}.tmp" "$CURRENT_LINK"
   rm -f "$PENDING_FLAG"
   echo "$CUR" > "$PREV_FILE"
