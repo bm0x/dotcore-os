@@ -98,9 +98,10 @@ jobs:
             image-builder/build-img.sh \
             image-builder/verify-img.sh
 
-      - name: Run Python syntax, JSON schema, SSE Mirror & OTA Rollback test suite
+      - name: Run Python syntax, JS syntax, JSON schema, SSE Mirror & OTA Rollback test suite
         run: |
           python3 -m py_compile launcher/server.py launcher/kiosk-view.py
+          node --check launcher/web/app.js
           python3 - <<'PY'
           import json, pathlib, sys
           cfg = json.loads(pathlib.Path("launcher/config.json").read_text(encoding="utf-8"))
@@ -110,8 +111,30 @@ jobs:
           sys.path.insert(0, "launcher")
           import server
           q = server.BROKER.subscribe()
+          q2 = server.BROKER.subscribe()
           snap = server.COLLECTOR.snapshot(cfg)
-          ui = server.COLLECTOR.update_ui_state({"view": "apps", "theme": "light", "motion": "fluid"})
+          assert "ui" in snap and "revision" in snap["ui"]
+
+          # Verify revisioned UI sync, origin/seq propagation & no-op suppression
+          ui1 = server.COLLECTOR.update_ui_state(
+              {"view": "apps", "theme": "light", "motion": "fluid"},
+              source="tab-a",
+              seq=7,
+          )
+          assert ui1["view"] == "apps" and ui1["origin"] == "tab-a" and ui1["seq"] == 7
+          rev1 = ui1["revision"]
+          assert rev1 >= 1
+
+          # Identical patch must NOT bump revision or emit redundant ui_sync
+          ui_noop = server.COLLECTOR.update_ui_state(
+              {"view": "apps", "theme": "light", "motion": "fluid"},
+              source="tab-a",
+              seq=8,
+          )
+          assert ui_noop["revision"] == rev1
+
+          # Unicast send must reach only target queue
+          server.BROKER.send(q, "state", {"ok": True})
           launch = server.COLLECTOR.launch_app(cfg, "terminal")
 
           orig_ota = pathlib.Path("ota/ota-config.json").read_text(encoding="utf-8")
@@ -124,12 +147,25 @@ jobs:
           finally:
               pathlib.Path("ota/ota-config.json").write_text(orig_ota, encoding="utf-8")
 
-          events = []
+          events_q1, events_q2 = [], []
           while not q.empty():
-              events.append(q.get_nowait().splitlines()[0])
+              events_q1.append(q.get_nowait().splitlines()[0])
+          while not q2.empty():
+              events_q2.append(q2.get_nowait().splitlines()[0])
+
+          # Overflow coalescing test -> slow client receives event: resync
+          for idx in range(70):
+              server.BROKER.publish("telemetry", {"tick": idx})
+          overflow_events = []
+          while not q2.empty():
+              overflow_events.append(q2.get_nowait().splitlines()[0])
+          assert "event: resync" in overflow_events
+
           server.BROKER.unsubscribe(q)
-          assert "event: ui_sync" in events and "event: launch_transition" in events
-          print("CI SUITE PASSED | Events verified:", events)
+          server.BROKER.unsubscribe(q2)
+          assert "event: state" in events_q1 and "event: state" not in events_q2
+          assert "event: ui_sync" in events_q1 and "event: launch_transition" in events_q1
+          print("CI SUITE PASSED | Events verified:", events_q1)
           PY
 
   # ============================================================================

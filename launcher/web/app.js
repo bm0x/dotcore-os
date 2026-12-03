@@ -17,13 +17,30 @@
     shield: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z" />',
   };
 
+  const clientId = `c-${Math.random().toString(36).slice(2, 10)}`;
   let currentView = "overview";
   let currentAppCategory = "ALL";
   let mirrorSync = true;
   let ttsEnabled = true;
+  let syncedDisplays = 1;
   let lastState = null;
   let pendingPowerAction = null;
   let sseSource = null;
+  let sseConnected = false;
+  let sseFallbackTimer = null;
+
+  // Monotonic sync state: guarantees rapid taps never revert to stale echoes or telemetry
+  let localSeq = 0;
+  let lastAppliedRev = 0;
+  let pushInFlight = false;
+  let queuedPatch = null;
+
+  // DOM diff signatures to prevent destructive innerHTML rebuilds on Pi 3B+ WebKitGTK
+  let lastServicesSig = "";
+  let lastAppsSig = "";
+  let lastSpecsSig = "";
+  let lastOtaMetaSig = "";
+  let lastOtaSnapsSig = "";
 
   const $ = (id) => document.getElementById(id);
 
@@ -50,12 +67,49 @@
     } catch (_) {}
   }
 
-  /* Shared UI State Sync */
-  async function pushUiPatch(patch) {
+  function updateSyncBadge(count) {
+    if (typeof count === "number" && count >= 1) {
+      syncedDisplays = count;
+    }
+    $("sync-label").textContent = mirrorSync ? `SYNC // ${syncedDisplays}` : "SYNC OFF";
+    $("sync-toggle").classList.toggle("is-synced", mirrorSync);
+  }
+
+  /* Shared UI State Sync (Serialized + Coalesced — last tap always wins) */
+  function pushUiPatch(patch) {
     if (!mirrorSync && !("mirror_sync" in patch) && !("tts_enabled" in patch)) return;
+    queuedPatch = queuedPatch ? { ...queuedPatch, ...patch } : { ...patch };
+    if (!pushInFlight) {
+      void flushUiPatchQueue();
+    }
+  }
+
+  async function flushUiPatchQueue() {
+    if (pushInFlight) return;
+    pushInFlight = true;
     try {
-      await postJson("/api/ui", { ...patch, source: "client" });
-    } catch (_) {}
+      while (queuedPatch) {
+        const nextPatch = queuedPatch;
+        queuedPatch = null;
+        const seq = ++localSeq;
+        try {
+          const data = await postJson(
+            "/api/ui",
+            { ...nextPatch, source: clientId, seq },
+            false
+          );
+          if (data && data.ui && typeof data.ui.revision === "number") {
+            if (data.ui.revision > lastAppliedRev) {
+              lastAppliedRev = data.ui.revision;
+            }
+          }
+        } catch (_) {
+          // Next SSE state/resync will converge if connection blipped
+        }
+      }
+    } finally {
+      pushInFlight = false;
+    }
   }
 
   function flashSignalLed() {
@@ -87,8 +141,32 @@
     }, 520);
   }
 
-  function applySyncedUi(ui) {
+  function applySyncedUi(ui, { fromTelemetry = false } = {}) {
     if (!ui) return;
+
+    if (typeof ui.synced_displays === "number") {
+      updateSyncBadge(ui.synced_displays);
+    }
+
+    // Never let periodic telemetry clobber an in-flight local interaction
+    if (fromTelemetry && (pushInFlight || queuedPatch !== null)) {
+      return;
+    }
+
+    const rev = typeof ui.revision === "number" ? ui.revision : 0;
+    if (rev > 0) {
+      if (rev < lastAppliedRev) return;
+      if (fromTelemetry && rev === lastAppliedRev) return;
+    }
+
+    // Ignore stale echoes from our own earlier taps while newer local taps exist
+    if (ui.origin === clientId && typeof ui.seq === "number" && ui.seq < localSeq) {
+      return;
+    }
+
+    if (rev > lastAppliedRev) {
+      lastAppliedRev = rev;
+    }
 
     if (typeof ui.mirror_sync === "boolean") {
       mirrorSync = ui.mirror_sync;
@@ -102,11 +180,12 @@
       document.documentElement.setAttribute("data-motion", ui.motion);
     }
 
-    const count = ui.synced_displays || 1;
-    $("sync-label").textContent = mirrorSync ? `SYNC // ${count}` : "SYNC OFF";
-    $("sync-toggle").classList.toggle("is-synced", mirrorSync);
+    updateSyncBadge(ui.synced_displays);
 
     if (!mirrorSync) return;
+
+    // If this event is our own latest tap echoed back, local DOM is already up to date
+    if (ui.origin === clientId && ui.seq === localSeq) return;
 
     if (ui.theme && document.documentElement.getAttribute("data-theme") !== ui.theme) {
       applyThemeLocal(ui.theme);
@@ -119,17 +198,65 @@
     }
   }
 
-  /* Connect SSE Stream for Instant Real-Time Mirroring */
+  function stopFallbackPolling() {
+    if (sseFallbackTimer) {
+      clearInterval(sseFallbackTimer);
+      sseFallbackTimer = null;
+    }
+  }
+
+  function startFallbackPolling() {
+    if (sseFallbackTimer) return;
+    sseFallbackTimer = setInterval(() => {
+      if (!sseConnected) refresh();
+    }, 4000);
+  }
+
+  /* Connect SSE Stream for Instant Real-Time Mirroring (Zero Polling) */
   function connectSSE() {
     if (sseSource) sseSource.close();
     sseSource = new EventSource("/api/events");
+
+    sseSource.onopen = () => {
+      sseConnected = true;
+      stopFallbackPolling();
+    };
+
+    sseSource.addEventListener("state", (evt) => {
+      sseConnected = true;
+      stopFallbackPolling();
+      try {
+        const data = JSON.parse(evt.data);
+        render(data, { fromTelemetry: false });
+      } catch (_) {}
+    });
+
+    sseSource.addEventListener("telemetry", (evt) => {
+      sseConnected = true;
+      stopFallbackPolling();
+      try {
+        const data = JSON.parse(evt.data);
+        render(data, { fromTelemetry: true });
+      } catch (_) {}
+    });
 
     sseSource.addEventListener("ui_sync", (evt) => {
       flashSignalLed();
       try {
         const ui = JSON.parse(evt.data);
-        applySyncedUi(ui);
+        applySyncedUi(ui, { fromTelemetry: false });
       } catch (_) {}
+    });
+
+    sseSource.addEventListener("presence", (evt) => {
+      try {
+        const info = JSON.parse(evt.data);
+        updateSyncBadge(info.synced_displays);
+      } catch (_) {}
+    });
+
+    sseSource.addEventListener("resync", () => {
+      refresh();
     });
 
     sseSource.addEventListener("launch_transition", (evt) => {
@@ -146,7 +273,7 @@
         if (info.status) setStatus(info.status, "ok");
         if (info.tts) speakInBrowserIfNeeded(info.tts);
       } catch (_) {}
-      refresh();
+      if (!sseConnected) refresh();
     });
 
     sseSource.addEventListener("tts_speak", (evt) => {
@@ -158,7 +285,9 @@
     });
 
     sseSource.onerror = () => {
+      sseConnected = false;
       setStatus("SYNC RECONNECTING", "alert");
+      startFallbackPolling();
     };
   }
 
@@ -397,7 +526,7 @@
     try {
       const data = await postJson("/api/services/toggle", { id });
       setStatus(`${id} ${data.message || "UPDATED"}`, data.ok ? "ok" : "alert");
-      await refresh();
+      if (!sseConnected) await refresh();
     } catch (_) {
       setStatus("ERROR: SERVICE FAIL", "alert");
     }
@@ -416,7 +545,7 @@
   async function adjustAudio(patch) {
     try {
       await postJson("/api/audio", patch);
-      await refresh();
+      if (!sseConnected) await refresh();
     } catch (_) {
       setStatus("ERROR: AUDIO", "alert");
     }
@@ -425,7 +554,7 @@
   async function triggerMedia(action) {
     try {
       await postJson("/api/media", { action });
-      await refresh();
+      if (!sseConnected) await refresh();
     } catch (_) {
       setStatus("ERROR: MEDIA", "alert");
     }
@@ -438,7 +567,7 @@
     try {
       const data = await postJson("/api/command", { text: clean });
       setStatus(data.message || "OK", data.ok ? "ok" : "alert");
-      await refresh();
+      if (!sseConnected) await refresh();
     } catch (_) {
       setStatus("ERROR: COMMAND FAIL", "alert");
     }
@@ -471,12 +600,12 @@
   }
 
   /* Render Full State */
-  function render(state) {
+  function render(state, { fromTelemetry = false } = {}) {
     lastState = state;
 
     $("device-name").textContent = state.device?.name || "DCORE-PI3B+";
     $("runtime-mode").textContent = `[${state.runtime_mode}]`;
-    applySyncedUi(state.ui);
+    applySyncedUi(state.ui, { fromTelemetry });
 
     // Clock & Hero
     $("hero-clock").textContent = state.time.hhmm;
@@ -509,18 +638,24 @@
 
     renderAllApps(state.apps);
 
-    // Services
+    // Services (diffed — only rebuild DOM when a service state actually changes)
     const onCount = state.services.filter((s) => s.active).length;
     $("svc-count").textContent = `${onCount}/${state.services.length} ON`;
     $("services-view-status").textContent = `[${onCount} ACTIVE]`;
 
-    const ovSvc = $("overview-services");
-    ovSvc.innerHTML = "";
-    state.services.slice(0, 4).forEach((s) => ovSvc.appendChild(createServiceRow(s)));
+    const servicesSig = state.services
+      .map((s) => `${s.id}:${s.active ? 1 : 0}:${s.detail}`)
+      .join("|");
+    if (servicesSig !== lastServicesSig) {
+      lastServicesSig = servicesSig;
+      const ovSvc = $("overview-services");
+      ovSvc.innerHTML = "";
+      state.services.slice(0, 4).forEach((s) => ovSvc.appendChild(createServiceRow(s)));
 
-    const fullSvc = $("full-services-list");
-    fullSvc.innerHTML = "";
-    state.services.forEach((s) => fullSvc.appendChild(createServiceRow(s)));
+      const fullSvc = $("full-services-list");
+      fullSvc.innerHTML = "";
+      state.services.forEach((s) => fullSvc.appendChild(createServiceRow(s)));
+    }
 
     // Scripts
     const scriptsWrap = $("scripts-list");
@@ -552,23 +687,27 @@
     volEl.textContent = state.audio.muted ? "MUTE" : `${state.audio.volume}%`;
     volEl.classList.toggle("val-hot", state.audio.muted);
 
-    // System Specs
+    // System Specs (diffed)
     const specs = [
       ["DEVICE", state.device?.model || "RASPBERRY PI 3B+"],
       ["OPERATING SYSTEM", state.device?.os || "ALPINE LINUX AARCH64"],
       ["PROCESSOR", `BCM2837B0 // ${state.cpu.cores}X CORTEX-A53 @ ${state.cpu.freq_ghz} GHZ`],
       ["MEMORY", `${state.memory.total_mb} MB LPDDR2 + ZRAM`],
       ["GRAPHICS", "VIDEOCORE IV // VC4-KMS-V3D (WAYLAND)"],
-      ["LIVE MIRROR", `SSE // ${state.ui?.synced_displays || 1} DISPLAY(S) SYNCED`],
+      ["LIVE MIRROR", `SSE // ${state.ui?.synced_displays || syncedDisplays} DISPLAY(S) SYNCED`],
       ["TTS ENGINE", state.ui?.tts_engine || "PIPER / ESPEAK-NG"],
       ["NETWORK ADDRESS", `${state.network.ip} (${state.network.link})`],
     ];
-    $("system-specs").innerHTML = specs
-      .map(
-        ([k, v]) =>
-          `<div class="stat-row"><span class="mono-label muted">${k}</span><span class="mono-val">${v}</span></div>`
-      )
-      .join("");
+    const specsSig = specs.map(([k, v]) => `${k}=${v}`).join("|");
+    if (specsSig !== lastSpecsSig) {
+      lastSpecsSig = specsSig;
+      $("system-specs").innerHTML = specs
+        .map(
+          ([k, v]) =>
+            `<div class="stat-row"><span class="mono-label muted">${k}</span><span class="mono-val">${v}</span></div>`
+        )
+        .join("");
+    }
 
     if (state.ota) renderOTA(state.ota);
   }
@@ -603,35 +742,44 @@
       ["AUTH MODE", ota.has_token ? "PRIVATE PAT CONFIGURED" : "PUBLIC HTTPS"],
       ["WATCHDOG", "AUTO-ROLLBACK ARMED"],
     ];
-    $("ota-meta-rows").innerHTML = meta
-      .map(
-        ([k, v]) =>
-          `<div class="stat-row"><span class="mono-label muted">${k}</span><span class="mono-val">${v}</span></div>`
-      )
-      .join("");
+    const metaSig = meta.map(([k, v]) => `${k}=${v}`).join("|");
+    if (metaSig !== lastOtaMetaSig) {
+      lastOtaMetaSig = metaSig;
+      $("ota-meta-rows").innerHTML = meta
+        .map(
+          ([k, v]) =>
+            `<div class="stat-row"><span class="mono-label muted">${k}</span><span class="mono-val">${v}</span></div>`
+        )
+        .join("");
+    }
 
-    const snapWrap = $("ota-snapshots");
-    snapWrap.innerHTML = "";
-    (ota.snapshots || []).forEach((snap) => {
-      const row = document.createElement("div");
-      row.className = "snapshot-row";
-      row.innerHTML = `
-        <div class="service-meta">
-          <span class="mono-val">${snap.id}</span>
-          <span class="mono-label ${snap.active ? "val-good" : "muted"}">${snap.active ? "ACTIVE SLOT" : "RECOVERY SNAPSHOT"}</span>
-        </div>
-        ${
-          snap.active
-            ? '<span class="mono-label val-good">[LIVE]</span>'
-            : '<button type="button" class="ghost-link">RESTORE →</button>'
+    const snaps = ota.snapshots || [];
+    const snapsSig = snaps.map((s) => `${s.id}:${s.active ? 1 : 0}`).join("|");
+    if (snapsSig !== lastOtaSnapsSig) {
+      lastOtaSnapsSig = snapsSig;
+      const snapWrap = $("ota-snapshots");
+      snapWrap.innerHTML = "";
+      snaps.forEach((snap) => {
+        const row = document.createElement("div");
+        row.className = "snapshot-row";
+        row.innerHTML = `
+          <div class="service-meta">
+            <span class="mono-val">${snap.id}</span>
+            <span class="mono-label ${snap.active ? "val-good" : "muted"}">${snap.active ? "ACTIVE SLOT" : "RECOVERY SNAPSHOT"}</span>
+          </div>
+          ${
+            snap.active
+              ? '<span class="mono-label val-good">[LIVE]</span>'
+              : '<button type="button" class="ghost-link">RESTORE →</button>'
+          }
+        `;
+        const btn = row.querySelector("button");
+        if (btn) {
+          btn.addEventListener("click", () => triggerRollback(snap.id));
         }
-      `;
-      const btn = row.querySelector("button");
-      if (btn) {
-        btn.addEventListener("click", () => triggerRollback(snap.id));
-      }
-      snapWrap.appendChild(row);
-    });
+        snapWrap.appendChild(row);
+      });
+    }
   }
 
   async function saveOtaConfig(e) {
@@ -696,13 +844,16 @@
   }
 
   function renderAllApps(apps) {
-    const grid = $("all-apps-grid");
-    grid.innerHTML = "";
     const filtered = apps.filter((a) => {
       if (currentAppCategory === "ALL") return true;
       if (currentAppCategory === "SERVER") return a.category === "SERVER" || a.category === "DOMOTICS";
       return a.category === currentAppCategory;
     });
+    const sig = `${currentAppCategory}::${filtered.map((a) => a.id).join(",")}`;
+    if (sig === lastAppsSig) return;
+    lastAppsSig = sig;
+    const grid = $("all-apps-grid");
+    grid.innerHTML = "";
     filtered.forEach((app) => grid.appendChild(createAppCard(app)));
   }
 
@@ -711,7 +862,7 @@
       const res = await fetch("/api/state", { cache: "no-store" });
       if (!res.ok) throw new Error("HTTP error");
       const data = await res.json();
-      render(data);
+      render(data, { fromTelemetry: Boolean(lastState) });
     } catch (_) {
       setStatus("LINK LOST // RETRYING", "alert");
     }
@@ -787,12 +938,15 @@
 
     $("sync-toggle").addEventListener("click", () => {
       mirrorSync = !mirrorSync;
+      updateSyncBadge();
       pushUiPatch({ mirror_sync: mirrorSync });
       setStatus(mirrorSync ? "MIRROR SYNC ON" : "MIRROR SYNC OFF");
     });
 
     $("tts-toggle").addEventListener("click", () => {
       ttsEnabled = !ttsEnabled;
+      $("tts-toggle").classList.toggle("is-on", ttsEnabled);
+      $("tts-label").textContent = ttsEnabled ? "TTS ON" : "TTS OFF";
       pushUiPatch({ tts_enabled: ttsEnabled });
       setStatus(ttsEnabled ? "TTS ENABLED" : "TTS MUTED");
     });
@@ -865,8 +1019,10 @@
     });
 
     connectSSE();
-    refresh();
-    setInterval(refresh, 2000);
+    // Single bootstrap fallback only if SSE hasn't delivered initial `state` within 1.5s
+    setTimeout(() => {
+      if (!lastState) refresh();
+    }, 1500);
   }
 
   document.addEventListener("DOMContentLoaded", init);

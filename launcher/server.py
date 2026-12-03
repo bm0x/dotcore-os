@@ -51,14 +51,21 @@ def load_config() -> dict[str, Any]:
 
 
 class EventBroker:
-    """Thread-safe Server-Sent Events (SSE) broadcaster for real-time display mirroring."""
+    """Thread-safe SSE broadcaster. Never drops a client: on overflow it coalesces + asks for resync."""
+
+    RESYNC = "event: resync\ndata: {}\n\n"
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._clients: set[queue.Queue[str]] = set()
+        self._hooks: list[Any] = []
+
+    def add_hook(self, fn: Any) -> None:
+        """Register fn(event, data) called (outside the lock) after every publish."""
+        self._hooks.append(fn)
 
     def subscribe(self) -> queue.Queue[str]:
-        q: queue.Queue[str] = queue.Queue(maxsize=32)
+        q: queue.Queue[str] = queue.Queue(maxsize=64)
         with self._lock:
             self._clients.add(q)
         return q
@@ -71,17 +78,123 @@ class EventBroker:
         with self._lock:
             return len(self._clients)
 
+    @staticmethod
+    def _format(event: str, data: dict[str, Any]) -> str:
+        return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+    def send(self, q: queue.Queue[str], event: str, data: dict[str, Any]) -> None:
+        """Deliver to ONE client only (used for its initial snapshot)."""
+        self._offer(q, self._format(event, data))
+
+    def _offer(self, q: queue.Queue[str], payload: str) -> None:
+        try:
+            q.put_nowait(payload)
+        except queue.Full:
+            # Slow consumer: drop the backlog and tell it to refetch full state.
+            try:
+                while True:
+                    q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                q.put_nowait(self.RESYNC)
+            except queue.Full:
+                pass
+
     def publish(self, event: str, data: dict[str, Any]) -> None:
-        payload = f"event: {event}\ndata: {json.dumps(data)}\n\n"
+        payload = self._format(event, data)
         with self._lock:
-            dead: list[queue.Queue[str]] = []
-            for q in self._clients:
-                try:
-                    q.put_nowait(payload)
-                except queue.Full:
-                    dead.append(q)
-            for q in dead:
-                self._clients.discard(q)
+            targets = list(self._clients)
+        for q in targets:
+            self._offer(q, payload)
+        for fn in list(self._hooks):
+            try:
+                fn(event, data)
+            except Exception:  # noqa: BLE001 - a hook must never break publishing
+                pass
+
+
+class UIStateStore:
+    """Canonical, revisioned UI state. Own tiny lock: NEVER held during I/O or subprocesses."""
+
+    ALLOWED = {"view", "theme", "motion", "app_category", "mirror_sync", "tts_enabled", "active_focus"}
+    PERSIST = ("theme", "motion", "mirror_sync", "tts_enabled")
+    VIEWS = {"overview", "apps", "services", "system"}
+
+    def __init__(self, path: Path | None = None) -> None:
+        self._lock = threading.Lock()
+        self._path = path
+        self._state: dict[str, Any] = {
+            "view": "overview",
+            "theme": "dark",
+            "motion": "fluid",
+            "app_category": "ALL",
+            "mirror_sync": True,
+            "tts_enabled": True,
+            "active_focus": None,
+            "revision": 1,
+            "origin": "server",
+            "seq": 0,
+        }
+        self._load()
+
+    @classmethod
+    def _valid(cls, key: str, value: Any) -> bool:
+        if key == "view":
+            return value in cls.VIEWS
+        if key == "theme":
+            return value in ("dark", "light")
+        if key == "motion":
+            return value in ("fluid", "reduced")
+        if key == "app_category":
+            return isinstance(value, str) and 0 < len(value) <= 24
+        if key in ("mirror_sync", "tts_enabled"):
+            return isinstance(value, bool)
+        if key == "active_focus":
+            return value is None or (isinstance(value, str) and len(value) <= 64)
+        return False
+
+    def _load(self) -> None:
+        if not self._path or not self._path.exists():
+            return
+        try:
+            saved = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        for key in self.PERSIST:
+            if key in saved and self._valid(key, saved[key]):
+                self._state[key] = saved[key]
+
+    def _persist(self, snap: dict[str, Any]) -> None:
+        if not self._path:
+            return
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({k: snap[k] for k in self.PERSIST}), encoding="utf-8")
+            os.replace(tmp, self._path)
+        except OSError:
+            pass
+
+    def get(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state)
+
+    def apply(self, patch: dict[str, Any], origin: str = "web", seq: int = 0) -> tuple[dict[str, Any], bool]:
+        changed_keys: list[str] = []
+        with self._lock:
+            for key, value in patch.items():
+                if key in self.ALLOWED and self._valid(key, value) and self._state.get(key) != value:
+                    self._state[key] = value
+                    changed_keys.append(key)
+            if changed_keys:
+                self._state["revision"] += 1
+                self._state["origin"] = origin
+                self._state["seq"] = seq
+            snap = dict(self._state)
+        if any(k in self.PERSIST for k in changed_keys):
+            self._persist(snap)
+        return snap, bool(changed_keys)
 
 
 class TTSEngine:
@@ -170,6 +283,8 @@ class TTSEngine:
 
 BROKER = EventBroker()
 TTS = TTSEngine()
+UI = UIStateStore(Path("/var/lib/dotcore/ui-state.json") if IS_ALPINE else None)
+TTS.enabled = bool(UI.get()["tts_enabled"])
 
 
 class OTAManager:
@@ -440,47 +555,58 @@ class TelemetryCollector:
         }
         self._last_action = {"status": "READY", "timestamp": time.strftime("%H:%M:%S")}
 
-        # Shared canonical UI mirror state (synced in real time to HDMI + all web clients)
-        self._ui_state: dict[str, Any] = {
-            "view": "overview",
-            "theme": "dark",
-            "motion": "fluid",
-            "app_category": "ALL",
-            "mirror_sync": True,
-            "tts_enabled": True,
-            "active_focus": None,
-            "revision": 1,
+        # Locks are deliberately split so slow subprocess work can never block UI sync:
+        #   _lock         -> micro critical sections only (cpu history, sim state)
+        #   _action_lock  -> serializes service/volume/media actions (may run subprocesses)
+        #   _cache_lock   -> guards the slow/fast telemetry caches
+        self._action_lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._fast_cache: tuple[float, dict[str, Any]] | None = None
+        self._slow_cache: tuple[float, dict[str, Any]] | None = None
+        self._ota_cache: tuple[float, dict[str, Any]] | None = None
+        self._wake = threading.Event()
+        self._sampler_running = False
+        self._ota_dirty = False
+
+    # ------------------------------------------------------------------ UI state
+    def get_ui_state(self) -> dict[str, Any]:
+        return {
+            **UI.get(),
+            "synced_displays": max(BROKER.client_count(), 1),
+            "tts_engine": TTS.backend_name(),
+            "last_spoken": TTS.last_spoken,
         }
 
-    def get_ui_state(self) -> dict[str, Any]:
-        with self._lock:
-            return {
-                **self._ui_state,
-                "synced_displays": max(BROKER.client_count(), 1),
-                "tts_engine": TTS.backend_name(),
-                "last_spoken": TTS.last_spoken,
-            }
+    def update_ui_state(self, patch: dict[str, Any], source: str = "web", seq: int = 0) -> dict[str, Any]:
+        snap, changed = UI.apply(patch, origin=source, seq=seq)
+        if "tts_enabled" in patch and isinstance(patch["tts_enabled"], bool):
+            TTS.enabled = snap["tts_enabled"]
+        out = {
+            **snap,
+            "source": source,
+            "synced_displays": max(BROKER.client_count(), 1),
+            "tts_engine": TTS.backend_name(),
+        }
+        if changed:  # no-op patches never produce events (prevents echo storms / reverts)
+            BROKER.publish("ui_sync", out)
+        return out
 
-    def update_ui_state(self, patch: dict[str, Any], source: str = "web") -> dict[str, Any]:
-        allowed = {"view", "theme", "motion", "app_category", "mirror_sync", "tts_enabled", "active_focus"}
-        with self._lock:
-            changed = False
-            for k, v in patch.items():
-                if k in allowed and self._ui_state.get(k) != v:
-                    self._ui_state[k] = v
-                    changed = True
-            if "tts_enabled" in patch:
-                TTS.enabled = bool(patch["tts_enabled"])
-            if changed:
-                self._ui_state["revision"] += 1
-            snapshot_ui = {
-                **self._ui_state,
-                "source": source,
-                "synced_displays": max(BROKER.client_count(), 1),
-                "tts_engine": TTS.backend_name(),
-            }
-        BROKER.publish("ui_sync", snapshot_ui)
-        return snapshot_ui
+    def mark_dirty(self, ota: bool = False) -> None:
+        """Request a refresh. With the sampler alive the stale cache keeps serving (handlers never
+        block) while the sampler refreshes + pushes immediately; without it we invalidate."""
+        with self._cache_lock:
+            if self._sampler_running:
+                if ota:
+                    self._ota_dirty = True
+            else:
+                self._slow_cache = None
+                if ota:
+                    self._ota_cache = None
+        self._wake.set()
+
+    def on_event(self, event: str, data: dict[str, Any]) -> None:
+        if event == "state_dirty":
+            self.mark_dirty(ota=str(data.get("reason", "")).startswith("ota"))
 
     def _broadcast_state_change(self, event: str, payload: dict[str, Any]) -> None:
         BROKER.publish(event, payload)
@@ -592,7 +718,7 @@ class TelemetryCollector:
         return self._sim_volume, self._sim_muted
 
     def set_volume(self, volume: int | None = None, muted: bool | None = None) -> dict[str, Any]:
-        with self._lock:
+        with self._action_lock:
             if volume is not None:
                 self._sim_volume = max(0, min(100, int(volume)))
                 if IS_LINUX and shutil.which("wpctl"):
@@ -652,7 +778,7 @@ class TelemetryCollector:
         }
 
     def media_action(self, action: str) -> dict[str, Any]:
-        with self._lock:
+        with self._action_lock:
             if IS_LINUX and shutil.which("playerctl"):
                 cmd_map = {
                     "toggle": "play-pause",
@@ -739,7 +865,7 @@ class TelemetryCollector:
         if not svc:
             return {"ok": False, "error": f"UNKNOWN SERVICE: {svc_id}"}
 
-        with self._lock:
+        with self._action_lock:
             if IS_ALPINE:
                 currently_active = self._service_running_linux(svc)
                 desired = (not currently_active) if target_state is None else target_state
@@ -955,85 +1081,158 @@ class TelemetryCollector:
         self._broadcast_state_change("tts_speak", tts_res)
         return {"ok": True, "message": "TTS SPOKEN", "tts": tts_res}
 
-    def snapshot(self, config: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            t = time.time()
-            if IS_LINUX:
-                cpu = self._read_cpu_percent_linux()
-                temp_c = self._read_temp_linux() or 46.2
-                mem = self._read_memory_linux()
-                uptime_s = self._read_uptime_linux()
-                wifi = self._read_wifi_ssid_linux()
-                mode = "ALPINE LIVE" if IS_ALPINE else "LINUX HOST"
-            else:
-                wave = math.sin(t / 4.0) * 6.5 + math.cos(t / 9.0) * 3.5
-                active_svcs = sum(1 for v in self._sim_services.values() if v)
-                cpu = round(max(4.0, min(96.0, 16.0 + active_svcs * 2.4 + wave)), 1)
-                temp_c = round(43.5 + (cpu * 0.19), 1)
-                used_mb = int(148 + active_svcs * 34 + wave * 3)
-                mem = {
-                    "used_mb": used_mb,
-                    "total_mb": 924,
-                    "percent": round((used_mb / 924) * 100),
-                    "zram_mb": 42 if active_svcs >= 4 else 16,
-                }
-                uptime_s = int(t - self._start_time) + 14820
-                wifi = "WIFI 5GHZ // -52DBM"
-                mode = "PREVIEW MODE"
+    # ------------------------------------------------------------------ telemetry
+    FAST_TTL = 0.8   # cpu/mem/temp are cheap /proc reads; share one sample between callers
+    SLOW_TTL = 3.0   # subprocess-backed probes (services, audio, media, wifi) + disk
+    OTA_TTL = 20.0   # `dotcore-ota status` spawns python: keep it rare
 
+    def _collect_fast(self) -> dict[str, Any]:
+        """Cheap telemetry. Never runs subprocesses."""
+        now = time.time()
+        with self._cache_lock:
+            if self._fast_cache and now - self._fast_cache[0] < self.FAST_TTL:
+                return self._fast_cache[1]
+
+        t = now
+        if IS_LINUX:
+            cpu = self._read_cpu_percent_linux()
+            temp_c = self._read_temp_linux() or 46.2
+            mem = self._read_memory_linux()
+            uptime_s = self._read_uptime_linux()
+            mode = "ALPINE LIVE" if IS_ALPINE else "LINUX HOST"
+        else:
+            wave = math.sin(t / 4.0) * 6.5 + math.cos(t / 9.0) * 3.5
+            active_svcs = sum(1 for v in self._sim_services.values() if v)
+            cpu = round(max(4.0, min(96.0, 16.0 + active_svcs * 2.4 + wave)), 1)
+            temp_c = round(43.5 + (cpu * 0.19), 1)
+            used_mb = int(148 + active_svcs * 34 + wave * 3)
+            mem = {
+                "used_mb": used_mb,
+                "total_mb": 924,
+                "percent": round((used_mb / 924) * 100),
+                "zram_mb": 42 if active_svcs >= 4 else 16,
+            }
+            uptime_s = int(t - self._start_time) + 14820
+            mode = "PREVIEW MODE"
+
+        with self._lock:  # micro critical section: history + simulated media only
             self._cpu_history.append(int(round(cpu)))
-            if IS_LINUX:
-                media_state = self._read_media_linux()
-            else:
+            history = list(self._cpu_history)
+            sim_media = None
+            if not IS_LINUX:
                 if self._sim_media["state"] == "PLAYING":
                     self._sim_media["position_pct"] = (self._sim_media["position_pct"] + 1) % 100
-                media_state = dict(self._sim_media)
+                sim_media = dict(self._sim_media)
 
-            vol, muted = self._read_volume()
-            storage = self._read_storage()
-            hours, rem = divmod(uptime_s, 3600)
-            mins, _ = divmod(rem, 60)
+        hours, rem = divmod(uptime_s, 3600)
+        mins, _ = divmod(rem, 60)
+        fast = {
+            "runtime_mode": mode,
+            "time": {
+                "hhmm": time.strftime("%H:%M"),
+                "seconds": time.strftime("%S"),
+                "date": time.strftime("%a %d %b %Y").upper(),
+            },
+            "cpu": {"percent": cpu, "temp_c": temp_c, "cores": 4, "freq_ghz": 1.4, "history": history},
+            "memory": mem,
+            "uptime": f"{hours:02d}H {mins:02d}M",
+            "_sim_media": sim_media,
+        }
+        with self._cache_lock:
+            self._fast_cache = (time.time(), fast)
+        return fast
 
-            return {
-                "runtime_mode": mode,
-                "device": config.get("device", {}),
-                "ui": {
-                    **self._ui_state,
-                    "synced_displays": max(BROKER.client_count(), 1),
-                    "tts_engine": TTS.backend_name(),
-                    "last_spoken": TTS.last_spoken,
-                },
-                "time": {
-                    "hhmm": time.strftime("%H:%M"),
-                    "seconds": time.strftime("%S"),
-                    "date": time.strftime("%a %d %b %Y").upper(),
-                },
-                "cpu": {
-                    "percent": cpu,
-                    "temp_c": temp_c,
-                    "cores": 4,
-                    "freq_ghz": 1.4,
-                    "history": list(self._cpu_history),
-                },
-                "memory": mem,
-                "storage": storage,
-                "network": {
-                    "ip": self._read_ip(),
-                    "link": wifi,
-                    "connected": True,
-                },
-                "audio": {"volume": vol, "muted": muted},
-                "media": media_state,
-                "uptime": f"{hours:02d}H {mins:02d}M",
-                "services": self.get_services(config),
-                "apps": config.get("apps", []),
-                "custom_scripts": config.get("custom_scripts", []),
-                "ota": OTA.status(),
-                "last_action": dict(self._last_action),
-            }
+    def _collect_slow(self, config: dict[str, Any]) -> dict[str, Any]:
+        """Subprocess-backed probes. May block for seconds on a Pi: NEVER call while holding a lock."""
+        vol, muted = self._read_volume()
+        return {
+            "network": {
+                "ip": self._read_ip(),
+                "link": self._read_wifi_ssid_linux() if IS_LINUX else "WIFI 5GHZ // -52DBM",
+                "connected": True,
+            },
+            "audio": {"volume": vol, "muted": muted},
+            "media": self._read_media_linux() if IS_LINUX else None,
+            "storage": self._read_storage(),
+            "services": self.get_services(config),
+        }
+
+    def _get_slow(self, config: dict[str, Any]) -> dict[str, Any]:
+        now = time.time()
+        with self._cache_lock:
+            cached = self._slow_cache
+            ota_cached = self._ota_cache
+        # While the sampler thread is alive, request handlers NEVER block on probes.
+        if cached is None or (not self._sampler_running and now - cached[0] > 5.0):
+            fresh = self._collect_slow(config)
+            with self._cache_lock:
+                self._slow_cache = (time.time(), fresh)
+            cached = self._slow_cache
+        if ota_cached is None:
+            ota_val = OTA.status()
+            with self._cache_lock:
+                self._ota_cache = (time.time(), ota_val)
+            ota_cached = self._ota_cache
+        return {**cached[1], "ota": ota_cached[1]}
+
+    def snapshot(self, config: dict[str, Any]) -> dict[str, Any]:
+        fast = self._collect_fast()
+        slow = self._get_slow(config)
+        media = slow["media"] if slow["media"] is not None else (fast["_sim_media"] or dict(self._sim_media))
+        return {
+            "runtime_mode": fast["runtime_mode"],
+            "device": config.get("device", {}),
+            "ui": {
+                **UI.get(),
+                "synced_displays": max(BROKER.client_count(), 1),
+                "tts_engine": TTS.backend_name(),
+                "last_spoken": TTS.last_spoken,
+            },
+            "time": fast["time"],
+            "cpu": fast["cpu"],
+            "memory": fast["memory"],
+            "storage": slow["storage"],
+            "network": slow["network"],
+            "audio": slow["audio"],
+            "media": media,
+            "uptime": fast["uptime"],
+            "services": slow["services"],
+            "apps": config.get("apps", []),
+            "custom_scripts": config.get("custom_scripts", []),
+            "ota": slow["ota"],
+            "last_action": dict(self._last_action),
+        }
+
+    def run_sampler(self) -> None:
+        """Background thread: refreshes slow probes and PUSHES telemetry over SSE (no client polling)."""
+        self._sampler_running = True
+        while True:
+            woke = self._wake.wait(timeout=1.0)
+            self._wake.clear()
+            try:
+                config = load_config()
+                now = time.time()
+                with self._cache_lock:
+                    slow_age = now - self._slow_cache[0] if self._slow_cache else 1e9
+                    ota_age = now - self._ota_cache[0] if self._ota_cache else 1e9
+                if woke or slow_age >= self.SLOW_TTL:
+                    fresh = self._collect_slow(config)
+                    with self._cache_lock:
+                        self._slow_cache = (time.time(), fresh)
+                if ota_age >= self.OTA_TTL or self._ota_dirty:
+                    self._ota_dirty = False
+                    ota_val = OTA.status()
+                    with self._cache_lock:
+                        self._ota_cache = (time.time(), ota_val)
+                if BROKER.client_count() > 0:
+                    BROKER.publish("telemetry", self.snapshot(config))
+            except Exception as exc:  # noqa: BLE001 - sampler must survive any probe failure
+                print(f"[DOTCORE-OS] sampler error: {exc}", flush=True)
+                time.sleep(1.0)
 
 
 COLLECTOR = TelemetryCollector()
+BROKER.add_hook(COLLECTOR.on_event)
 
 
 class LauncherHandler(SimpleHTTPRequestHandler):
@@ -1041,6 +1240,14 @@ class LauncherHandler(SimpleHTTPRequestHandler):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, directory=str(WEB_DIR), **kwargs)
+
+    def setup(self) -> None:
+        super().setup()
+        try:  # push small SSE/JSON frames immediately (no Nagle batching => lower latency)
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
@@ -1071,11 +1278,16 @@ class LauncherHandler(SimpleHTTPRequestHandler):
         self.send_header("Connection", "keep-alive")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
+        self.close_connection = True
 
         q = BROKER.subscribe()
-        # Immediately push current canonical UI state & display count
-        BROKER.publish("ui_sync", COLLECTOR.get_ui_state())
         try:
+            self.wfile.write(b"retry: 1000\n\n")
+            # Full state goes ONLY to the connecting client (never broadcast: that used to make every
+            # other display re-apply state and could roll back in-flight changes).
+            BROKER.send(q, "state", COLLECTOR.snapshot(load_config()))
+            BROKER.publish("presence", {"synced_displays": BROKER.client_count()})
+            self.wfile.flush()
             while True:
                 try:
                     msg = q.get(timeout=15)
@@ -1088,7 +1300,7 @@ class LauncherHandler(SimpleHTTPRequestHandler):
             pass
         finally:
             BROKER.unsubscribe(q)
-            BROKER.publish("ui_sync", COLLECTOR.get_ui_state())
+            BROKER.publish("presence", {"synced_displays": max(BROKER.client_count(), 1)})
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -1146,7 +1358,15 @@ class LauncherHandler(SimpleHTTPRequestHandler):
             return
 
         if parsed.path == "/api/ui":
-            ui = COLLECTOR.update_ui_state(body, source=str(body.get("source", "web")))
+            try:
+                seq = int(body.get("seq", 0))
+            except (TypeError, ValueError):
+                seq = 0
+            ui = COLLECTOR.update_ui_state(
+                body,
+                source=str(body.get("source", "web"))[:64],
+                seq=seq,
+            )
             self._send_json({"ok": True, "ui": ui})
             return
 
@@ -1215,13 +1435,25 @@ class LauncherHandler(SimpleHTTPRequestHandler):
         self._send_json({"ok": False, "error": "NOT FOUND"}, HTTPStatus.NOT_FOUND)
 
 
+class DotCoreHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="DotCore OS Alpine Bento Launcher Server")
     parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080)")
     args = parser.parse_args()
 
-    server = ThreadingHTTPServer((args.host, args.port), LauncherHandler)
+    sampler = threading.Thread(
+        target=COLLECTOR.run_sampler,
+        name="dotcore-telemetry-sampler",
+        daemon=True,
+    )
+    sampler.start()
+
+    server = DotCoreHTTPServer((args.host, args.port), LauncherHandler)
     print(f"[DOTCORE-OS] Launcher listening on http://{args.host}:{args.port}")
     print(f"[DOTCORE-OS] TTS Engine: {TTS.backend_name()} | Live Mirror SSE: /api/events")
     try:
